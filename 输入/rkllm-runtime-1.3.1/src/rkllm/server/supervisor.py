@@ -25,7 +25,8 @@ from typing import Iterator
 
 from ..worker.frames import (OP_ABORT, OP_END, OP_ERROR, OP_HEARTBEAT,
                              OP_READY, OP_RUN, OP_TOKEN, PROTOCOL_VERSION,
-                             FrameError, read_frame, write_frame)
+                             FrameError, normalize_images, read_frame,
+                             write_frame)
 
 SRC_DIR = str(Path(__file__).resolve().parents[2])
 log = logging.getLogger("rkllm.server.supervisor")
@@ -77,22 +78,30 @@ class WorkerClient:
     def run(self, prompt: str, *, role: str = "user",
             enable_thinking: bool = False, max_new_tokens: int | None = None,
             sampling: dict | None = None, cache_hint: bool = True,
-            request_timeout_s: int = 900, lora: str | None = None) -> Iterator[str]:
+            request_timeout_s: int = 900, lora: str | None = None,
+            images: list[str] | None = None) -> Iterator[str]:
         req_id = uuid.uuid4().hex[:10]
         self._run_id = req_id
         self.active = True
         self.last_heartbeat = time.monotonic()
+        # 多模态（A5）：run 帧只带图片**路径**（embedding 在 worker 内产生，
+        # 不穿帧）；normalize_images 校验数量/长度，超限在写帧前就抛
+        # FrameError，避免把畸形请求发给 worker。
+        image_paths = normalize_images(images)
+        params = {"role": role,
+                  "enable_thinking": enable_thinking,
+                  "max_new_tokens": max_new_tokens,
+                  "sampling": sampling,
+                  "cache_hint": cache_hint,
+                  "lora": lora}
+        if image_paths:
+            params["images"] = image_paths
         try:
             try:
                 with self._write_lock:
                     write_frame(self._wfile, {"op": OP_RUN, "id": req_id,
                                               "prompt": prompt,
-                                              "params": {"role": role,
-                                                         "enable_thinking": enable_thinking,
-                                                         "max_new_tokens": max_new_tokens,
-                                                         "sampling": sampling,
-                                                         "cache_hint": cache_hint,
-                                                         "lora": lora}})
+                                              "params": params})
             except OSError as exc:
                 # worker 被 kill -9 后第一次写帧是 BrokenPipeError，不是 EOF：
                 # 不转成 WorkerDown 的话，自愈逻辑不会触发，路由层还会把它当 500。
@@ -202,6 +211,10 @@ class Supervisor:
         self._recover_thread: threading.Thread | None = None
         # D10：worker 在 ready 帧里报回真正 dlopen 的库指纹（server 不重复加载）
         self.lib_fingerprint: dict | None = None
+        # 多模态（A5/A6）：worker 加载视觉编码器后报回探测尺寸
+        # （n_image_tokens/embed_size/model_width/height），供 /v1/capabilities
+        # 与 /health 暴露；未配置视觉模型时为 None。
+        self.vision_info: dict | None = None
 
     # -- 状态 ---------------------------------------------------------------
 
@@ -308,6 +321,7 @@ class Supervisor:
                 "size": ready.get("lib_size"),
                 "path": ready.get("lib_path"),
             }
+        self.vision_info = ready.get("vision") or None
         self.state = "ready"
         # P1-10：加载完成，把读超时从 load_timeout 提升到请求超时，避免长 prefill
         # （>300s 但 <900s 的合法请求）被误判 WorkerDown 而触发重启 + 503。
@@ -542,7 +556,8 @@ class Supervisor:
         """带自愈的执行入口：连接失效时重启一次再抛（由路由转 503）。
 
         kwargs 原样透传（role / enable_thinking / max_new_tokens / sampling /
-        lora）——采样参数由 Pipeline 合成后经这里下发到 worker。
+        lora / images）——采样参数与图片路径由 Pipeline 合成后经这里下发到
+        worker（多模态 A5：images 是本地图片路径列表）。
 
         P2.2：`request_timeout_s`（= `queue.request_timeout_s`）此前只进了
         `WorkerClient.run` 的逐帧 deadline，socket 读超时仍是构造时的默认
@@ -618,6 +633,9 @@ class LocalSupervisor:
         self.state = "ready"          # 引擎在构造时就已加载完成
         self.metrics = {"worker_restarts_total": 0}
         self.lib_fingerprint = getattr(engine, "lib_fingerprint", None)
+        # 多模态：进程内模式的视觉探测信息直接问引擎（子进程模式走 ready 帧）
+        self.vision_info = (engine.vision_info()
+                            if hasattr(engine, "vision_info") else None)
 
     def is_ready(self) -> bool:
         return self.state == "ready"
@@ -634,7 +652,8 @@ class LocalSupervisor:
                 sampling: dict | None = None,
                 cache_hint: bool = True,
                 request_timeout_s: int = 900,
-                lora: str | None = None) -> Iterator[str]:
+                lora: str | None = None,
+                images: list[str] | None = None) -> Iterator[str]:
         """与 `Supervisor.execute` 同语义：超过 `request_timeout_s` 中止推理。
 
         P2：此前该参数被完全忽略（进程内模式没有 socket 超时），长 prefill
@@ -658,7 +677,7 @@ class LocalSupervisor:
             yield from self.engine.stream(
                 prompt, role=role, enable_thinking=enable_thinking,
                 sampling=sampling, max_new_tokens=max_new_tokens,
-                cache_hint=cache_hint, lora=lora)
+                cache_hint=cache_hint, lora=lora, images=images)
             # 对齐 worker 的 end 帧：产出 perf 元数据（usage exact counts 与
             # finish_reason 的 length 判定的依据）。此前进程内模式没有这段，
             # 与 subprocess 路径行为不一致。

@@ -636,7 +636,7 @@ def test_old_initialize_then_initialize_again_is_ok():
     finally:
         _shutdown(srv)
     assert frames[0]["result"]["protocolVersion"] == "2025-11-25"
-    assert len(frames[2]["result"]["tools"]) == 6
+    assert len(frames[2]["result"]["tools"]) == 7
 
 
 # ===========================================================================
@@ -659,7 +659,7 @@ def test_conformance_script_45_of_45_verbose():
         cwd=str(REPO), capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=180)
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
-    assert "45/45" in result.stdout
+    assert "57/57" in result.stdout
     assert result.stdout.count("PASS") >= 45          # --verbose 真的逐条打印
 
 

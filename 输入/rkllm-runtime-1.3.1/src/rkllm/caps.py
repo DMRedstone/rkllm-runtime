@@ -15,8 +15,8 @@ from __future__ import annotations
 
 from typing import Any
 
-__all__ = ["CAPS", "param_tier", "check_request_params", "reject_message",
-           "JSON_OBJECT_SCHEMA"]
+__all__ = ["CAPS", "capabilities", "endpoint_tier", "param_tier",
+           "check_request_params", "reject_message", "JSON_OBJECT_SCHEMA"]
 
 # ---------------------------------------------------------------------------
 # 端点三档
@@ -24,12 +24,21 @@ __all__ = ["CAPS", "param_tier", "check_request_params", "reject_message",
 
 ENDPOINTS: dict[str, str] = {
     "chat.completions": "native",
+    # 多模态（待办事项 §3.2.3/A6）：内容 part 支持 text + image_url；image_url
+    # 只收 data URI / 裸 base64 / 板端本地路径，远程 http(s) 不代抓（见
+    # UNSUPPORTED_PARAMS 的 image_url.remote）。视觉能力还取决于
+    # model.vision_encoder_path：未配置时 capabilities(cfg) 动态降为
+    # unsupported（静态表按"已配置"的目标态渲染）。
     "completions": "native",          # 薄封装：prompt 直喂 runtime
     "responses": "emulated",          # 翻译层：Responses -> Chat（02 §4）
     "models": "native",               # 单模型；models/{id} 返回同一对象
     "embeddings": "unsupported",      # 仅当配置 embedding 模型才可用，不假装支持
     "messages(anthropic)": "unsupported",
     "moderations": "unsupported",     # 有根路径别名（双前缀挂载），故必须显式 501 而非 404
+    # 语音转写（待办事项 §3.3/B4）：wav 走 sherpa-onnx + SenseVoice 的 CPU
+    # 子进程；asr.enabled=false 时由 capabilities(cfg) 动态降为 unsupported
+    # （静态表按默认 true 的目标态渲染）。
+    "audio.transcriptions": "native",
     "health": "native",               # 非标准扩展
     "ready": "native",
     "metrics": "native",
@@ -48,6 +57,9 @@ NATIVE_PARAMS: tuple[str, ...] = (
     "temperature", "top_p", "top_k", "repeat_penalty",
     "presence_penalty", "frequency_penalty",
     "enable_thinking",
+    # 多模态 §3.2.3/A6：messages[].content 的 part 级参数。native 仅指
+    # data URI/裸 base64/本地路径；远程抓取是 image_url.remote（unsupported）。
+    "image_url",
 )
 
 EMULATED_PARAMS: tuple[str, ...] = (
@@ -66,6 +78,10 @@ IGNORED_PARAMS: tuple[str, ...] = (
 UNSUPPORTED_PARAMS: tuple[str, ...] = (
     "n>1", "seed", "logprobs", "top_logprobs", "logit_bias",
     "modalities", "audio", "prediction",
+    # 多模态 §3.2.3/A6：image_url 本身 native（data URI/base64/本地路径），
+    # 但远程 http(s) 由服务端代抓不实现——SSRF 面 + 板端网络不可控；请求在
+    # server/schemas.py 里就 400，不落到 worker。
+    "image_url.remote",
     # P2-1：此前标 emulated 但没有任何实现——`parallel_tool_calls=false` 的
     # "最多一个工具调用"语义无法保证（模型可能一次吐出多个），`true` 也没有
     # 额外的并行保证。按诚实原则降级为 unsupported（warn 策略只写响应头，
@@ -93,6 +109,18 @@ LIMITS: dict[str, Any] = {
     "concurrency": 1,
     "queue": 32,
     "request_timeout_s": 900,
+    # 多模态口径（待办事项 §3.2.3/A6 / §3.3/B6）：告诉客户端"能收什么、
+    # 多长、图会花多少 token"，避免把远程 URL 或超长音频当成功发进来。
+    # 视觉解码只承诺这几种容器格式（OpenCV 静态链接可解的常见集合）。
+    "image_formats": ["png", "jpeg", "webp", "bmp"],
+    # 一期只承诺 wav（标准库 wave 解码）；其他格式要 ffmpeg，缺失时明确报错。
+    "audio_formats": ["wav"],
+    # 与 asr.max_seconds 默认值同源；实际生效值由 /v1/capabilities 按配置覆盖。
+    "audio_max_seconds": 60,
+    # 编码器探测值：0 = 尚未探测/未启用视觉。真实值（随 .rknn 模型而变，
+    # 写死会误导客户端）由 worker/vision.py 探测后回填到 /v1/capabilities。
+    "n_image_tokens": 0,
+    "embed_size": 0,
 }
 
 NOTES: dict[str, str] = {
@@ -128,6 +156,29 @@ NOTES: dict[str, str] = {
     "logprobs": "per-token logit copy too costly on 27B; not implemented",
     "balance": "no billing concept in a local shell; /user/balance is N/A",
     "fim": "FIM/prefix completion not supported by rkllm; a suffix request is rejected (400)",
+    # 多模态（待办事项 §3.2.3/A6）：image_url 是 messages[].content 的 part，
+    # 值可以是 data URI（data:image/<fmt>;base64,...）、裸 base64 或板端本地
+    # 路径；远程 http(s) 明确 400（image_url.remote unsupported），服务端不代抓。
+    # 视觉编码需 model.vision_encoder_path 指向与 .rkllm 配对同批次的 .rknn；
+    # 未配置时该能力降为 unsupported。图 token 数/embedding 维度见 limits。
+    "image_url": "native for data URI / bare base64 / local filesystem paths on "
+                 "the board; requires the paired .rknn vision encoder "
+                 "(model.vision_encoder_path, otherwise unsupported); remote "
+                 "http(s) URLs are never fetched and are rejected with 400",
+    "image_url.remote": "remote http(s) URL fetching is not implemented: the "
+                        "board will not fetch user-supplied URLs (SSRF and "
+                        "offline-network reasons); use a data URI, bare base64 "
+                        "or a local path instead (request is rejected at the "
+                        "schema layer with 400 unsupported_parameter)",
+    # 语音转写（待办事项 §3.3/B4/B6）：sherpa-onnx + SenseVoice 的 CPU 子进程；
+    # wav 由标准库解成 float32/16k/mono，非 wav 走 ffmpeg（缺失明确报错）。
+    # srt/vtt/verbose_json 一期 501；asr.enabled=false 时端点 501 + 能力降级。
+    "audio.transcriptions": "native: POST multipart (file/model/language/"
+                            "response_format/temperature) -> json {text} or plain "
+                            "text; only wav in phase one (other formats need "
+                            "ffmpeg); srt/vtt/verbose_json return 501; requires "
+                            "asr.enabled=true and the SenseVoice model files in "
+                            "asr.model_dir; length limit asr.max_seconds",
 }
 
 CAPS: dict[str, Any] = {
@@ -141,6 +192,96 @@ CAPS: dict[str, Any] = {
     "limits": LIMITS,
     "notes": NOTES,
 }
+
+
+# ---------------------------------------------------------------------------
+# 配置感知的能力视图（多模态：视觉编码器/ASR 是否启用）
+# ---------------------------------------------------------------------------
+
+
+def _cfg_value(config: Any, section: str, name: str, default: Any) -> Any:
+    """从 Config 对象 / 嵌套 dict / 扁平 dict 里取一个配置值（容错）。
+
+    caps.py 不能 import config.py（config 会反向依赖 server.auth，存在循环
+    风险，且能力表要对"任何长得像 Config 的对象"可用），所以这里 duck-typing：
+    - `Config`：`config.<section>.<name>`（AttributeError/KeyError → default）；
+    - 嵌套 dict：`config[section][name]`；
+    - 扁平 dict：`config["section.name"]`（连接器侧就是这种形状）。
+    """
+    if config is None:
+        return default
+    if isinstance(config, dict):
+        section_data = config.get(section)
+        if isinstance(section_data, dict) and name in section_data:
+            return section_data[name]
+        value = config.get("%s.%s" % (section, name), default)
+        return default if value is None else value
+    try:
+        section_view = getattr(config, section)
+    except (AttributeError, KeyError):
+        return default
+    try:
+        value = getattr(section_view, name)
+    except (AttributeError, KeyError):
+        return default
+    return default if value is None else value
+
+
+def _caps_view() -> dict[str, Any]:
+    """CAPS 的可变副本：列表/嵌套 dict 都复制，调用方改不到单一事实源。"""
+    return {
+        "endpoints": dict(ENDPOINTS),
+        "params": {tier: list(items) for tier, items in CAPS["params"].items()},
+        "limits": dict(LIMITS),
+        "notes": dict(NOTES),
+    }
+
+
+def capabilities(config: Any = None) -> dict[str, Any]:
+    """返回按**实际配置**收敛后的能力表（`/v1/capabilities` 应使用本函数）。
+
+    静态 `CAPS` 是"构建支持的目标态"（文档/支持矩阵由它渲染）；部署里能不能
+    真用取决于配置，二者不能混为一谈（表说 native、请求却 400 就是失信）：
+
+    - `asr.enabled=false` → `audio.transcriptions` 降为 unsupported；
+    - `model.vision_encoder_path` 为空（默认=视觉关闭）→ `image_url` 从
+      native 移到 unsupported（远程 `image_url.remote` 恒 unsupported）。
+
+    `config=None` 返回静态目标态（供文档渲染/未接线调用方使用）；真实服务路径
+    应传 `svc.cfg`，这样 `/v1/capabilities`、audio 端点的 501 判定与
+    「能力表与行为一致」审计口径同源。
+    """
+    view = _caps_view()
+    if config is None:
+        return view
+    # 显式属性读取：tests/test_config_coverage.py 的机械口径要求键有读取点，
+    # 而这两个键的读取点就在这里（合法），不要只走 _cfg_value 的动态字符串。
+    try:
+        asr_enabled = bool(config.asr.enabled)
+    except (AttributeError, KeyError, TypeError):
+        asr_enabled = bool(_cfg_value(config, "asr", "enabled", True))
+    try:
+        vision_path = str(config.model.vision_encoder_path or "")
+    except (AttributeError, KeyError, TypeError):
+        vision_path = str(_cfg_value(config, "model",
+                                     "vision_encoder_path", "") or "")
+    if not asr_enabled:
+        view["endpoints"]["audio.transcriptions"] = "unsupported"
+    if not vision_path:
+        params = view["params"]
+        if "image_url" in params["native"]:
+            params["native"].remove("image_url")
+        if "image_url" not in params["unsupported"]:
+            params["unsupported"].append("image_url")
+    return view
+
+
+def endpoint_tier(name: str, config: Any = None) -> str:
+    """端点档位（比 `ENDPOINTS.get` 多一层配置收敛：asr/vision 动态降级）。
+
+    未知端点按 unsupported 处理（与 `param_tier` 同一诚实原则）。
+    """
+    return capabilities(config)["endpoints"].get(name, "unsupported")
 
 
 # ---------------------------------------------------------------------------

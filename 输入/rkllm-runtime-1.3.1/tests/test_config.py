@@ -1,4 +1,4 @@
-"""config.py 单测：84 键契约、优先级、校验、迁移（N11/F13 验收）。"""
+"""config.py 单测：92 键契约、优先级、校验、迁移（N11/F13 验收）。"""
 
 from __future__ import annotations
 
@@ -14,13 +14,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from rkllm.config import SCHEMA, ConfigError, config_docs, load_config
 
-# 84 键分组计数（A 方案移除 mcp.task_threshold_s / max_input_chars 两个孤儿键）
-GROUP_COUNTS = {"server": 13, "model": 13, "engine": 10, "queue": 5,
-                "openai": 9, "cache": 5, "mcp": 22, "logging": 5, "metrics": 2}
+# 92 键分组计数（P2 84 键 + 多模态视觉 2 + 语音 6）
+GROUP_COUNTS = {"server": 13, "model": 15, "engine": 10, "queue": 5,
+                "openai": 9, "cache": 5, "mcp": 22, "logging": 5, "metrics": 2,
+                "asr": 6}
 
 
-def test_schema_is_exactly_84_keys():
-    assert len(SCHEMA) == 84
+def test_schema_is_exactly_92_keys():
+    assert len(SCHEMA) == 92
     counts: dict[str, int] = {}
     for key in SCHEMA:
         counts[key.section] = counts.get(key.section, 0) + 1

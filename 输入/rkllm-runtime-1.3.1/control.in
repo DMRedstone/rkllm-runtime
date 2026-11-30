@@ -5,8 +5,8 @@ Maintainer: @MAINTAINER@
 Homepage: https://github.com/DMRedstone/rkllm-runtime
 Section: libs
 Priority: optional
-Depends: @DEPENDS@
-Suggests: cmake, g++, pkg-config, libopencv-dev
+Depends: @DEPENDS@, python3-pip
+Suggests: cmake, g++, pkg-config, libopencv-dev, ffmpeg
 Description: RKLLM runtime and OpenAI-compatible model service for Rockchip NPU
  This package ships the Rockchip RKLLM runtime for deploying large language
  models on Rockchip NPU devices (RK3588/RK3576/RK3562/RV1126B): the shared

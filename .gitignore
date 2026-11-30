@@ -25,6 +25,10 @@ Thumbs.db
 
 工具/build/
 工具/dist/
+# 视觉编码器 libimgenc.so 的构建产物（由 工具/编译工具链/build_imgenc.sh 产出，
+# 二进制不入库；make_deb.py 会把它打进 deb 的 /usr/lib/rkllm-runtime/）
+工具/prebuilt/
+工具/build-imgenc/
 
 # 测试工具链的运行产物（报告、结果、语料）
 工具/大模型测试工具链/report*.html

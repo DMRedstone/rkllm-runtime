@@ -1,4 +1,4 @@
-"""6 个 MCP 工具（MCP 设计 §4.1–§4.4）。
+"""7 个 MCP 工具（MCP 设计 §4.1–§4.4；语音工具见多模态 §3.3 B5）。
 
 描述文案是给调用方模型看的提示词：能做什么、不能做什么、耗时、输出上限
 四件事必须写清（沿用旧连接器 ABILITY_NOTE 的做法）。
@@ -18,8 +18,10 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import math
+import os
 import threading
 import time
 from typing import Any, Callable
@@ -145,6 +147,11 @@ def _finite_float(value: Any) -> float | None:
 DEFAULT_CONTEXT = 4096
 DEFAULT_CONTEXT_MARGIN = 32
 DEFAULT_MAX_TOKENS = 512
+# 语音转写（local_llm_transcribe）：板端 max_body_bytes 默认 8 MiB，multipart
+# 开销后给音频留 7 MiB；超过就该由调用方切分，而不是让板端回 413。
+MAX_AUDIO_BYTES = 7 * 1024 * 1024
+# 与板端 config.py asr.language choices 同源（SenseVoice 支持集）
+ASR_LANGUAGES = ("auto", "zh", "en", "ja", "ko", "yue")
 
 # 模式预设：辅助任务的提示词骨架（中文语境，保留英文关键词）
 _MODE_PROMPTS = {
@@ -177,7 +184,7 @@ def _tool(name: str, desc: str, schema: dict, *,
 
 
 def tool_definitions(prefix: str = "local_llm_") -> list[dict]:
-    """6 个工具的定义（tools/list 返回值）。"""
+    """7 个工具的定义（tools/list 返回值）。"""
     p = prefix
     job_hint = _TOOL_DOC_COMMON % p
     return [
@@ -233,6 +240,29 @@ def tool_definitions(prefix: str = "local_llm_") -> list[dict]:
                   "system": {"type": "string"},
                   "mode": {"type": "string", "enum": sorted(_MODE_PROMPTS)}},
                "required": ["segments"]}),
+        _tool(p + "transcribe",
+              "语音转写：把音频转成文字（板端 sherpa-onnx + SenseVoice，"
+              "CPU 推理、不占 NPU，可与对话并行）。\n"
+              "输入二选一：audio_path（连接器所在主机的音频文件路径）或 "
+              "audio_base64（音频字节的 Base64）。一期只承诺 wav；其他格式"
+              "需要板端装了 ffmpeg。\n"
+              "耗时通常 < 10 秒（CPU，与音频时长近似线性）；单条上限由板端 "
+              "asr.max_seconds（默认 60 秒）决定，超长请先切分。\n"
+              "不适合：实时流式识别、说话人分离、超长录音。"
+              "板端 asr.enabled=false 时返回 isError（capability unsupported）。",
+              {"type": "object", "properties": {
+                  "audio_path": {"type": "string",
+                                 "description": "音频文件路径（与 audio_base64 "
+                                                "二选一）"},
+                  "audio_base64": {"type": "string",
+                                   "description": "音频字节的 Base64（与 "
+                                                  "audio_path 二选一）"},
+                  "language": {"type": "string",
+                               "enum": ["auto", "zh", "en", "ja", "ko", "yue"],
+                               "description": "语言提示；auto=自动识别"},
+                  "response_format": {"type": "string",
+                                      "enum": ["json", "text"],
+                                      "description": "json（默认）或 text"}}}),
         _tool(p + "status",
               "查看板端模型状态与能力：模型名、档位、上下文、队列、负载。"
               "只读，秒回。",
@@ -803,6 +833,67 @@ def build_handlers(backend, cfg: dict, jobs, *,
         return {"content": [{"type": "text", "text": payload}],
                 "_meta": {"finish_reasons": finishes, "max_tokens": used}}
 
+    def transcribe(params: dict, should_cancel=None, max_tokens_cap=None,
+                   timeout_s=None) -> dict:
+        """语音转写：本地路径或 Base64 → 板端 /v1/audio/transcriptions。
+
+        与推理工具不同，转写在板端 CPU 子进程里跑、不占 NPU，通常 <10 s，
+        因此 stdio 把它当"同步控制类"调用（不进 job/推理闸门）。参数错误
+        一律 -32602；板端 501/503 由 stdio 归一为有语义 isError。
+        """
+        if not isinstance(params, dict):
+            _invalid("arguments 必须是对象")
+        path = params.get("audio_path")
+        encoded = params.get("audio_base64")
+        if bool(path) == bool(encoded):
+            _invalid("必须且只能提供 audio_path / audio_base64 之一")
+        if isinstance(path, str) and path:
+            if not os.path.isfile(path):
+                _invalid("音频文件不存在：%s" % path)
+            try:
+                with open(path, "rb") as handle:
+                    audio = handle.read(MAX_AUDIO_BYTES + 1)
+            except OSError as exc:
+                _invalid("无法读取音频文件：%s" % exc)
+            filename = os.path.basename(path) or "audio.wav"
+        else:
+            if not isinstance(encoded, str) or not encoded.strip():
+                _invalid("audio_base64 必须是非空字符串")
+            try:
+                audio = base64.b64decode(encoded, validate=True)
+            except (ValueError, TypeError) as exc:
+                _invalid("audio_base64 不是合法 Base64：%s" % exc)
+            filename = "audio.wav"
+        if not audio:
+            _invalid("音频内容为空")
+        if len(audio) > MAX_AUDIO_BYTES:
+            _invalid("音频过大（%d 字节，上限 %d 字节 ≈ 板端 8 MiB 请求体）；"
+                     "请切分后再转写" % (len(audio), MAX_AUDIO_BYTES))
+        language = str(params.get("language") or "auto").lower()
+        if language not in ASR_LANGUAGES:
+            _invalid("language 仅支持：" + ", ".join(ASR_LANGUAGES))
+        response_format = str(params.get("response_format") or "json").lower()
+        if response_format not in ("json", "text"):
+            _invalid("response_format 仅支持 json / text")
+        result = backend.transcribe(audio, filename=filename,
+                                    language=language,
+                                    response_format=response_format,
+                                    timeout_s=timeout_s)
+        if not isinstance(result, dict):
+            result = {"text": str(result or "")}
+        text = str(result.get("text") or "")
+        meta: dict = {"language": result.get("language") or language,
+                      "bytes": len(audio)}
+        if result.get("duration_s") is not None:
+            meta["duration_s"] = result["duration_s"]
+        if not text.strip():
+            return {"content": [{"type": "text",
+                                 "text": "板端未识别出文本（空音频/纯静音/"
+                                         "语言不匹配？）"}],
+                    "isError": True, "_meta": meta}
+        return {"content": [{"type": "text", "text": _clip_result(text)}],
+                "_meta": meta}
+
     def status(params: dict, should_cancel=None, max_tokens_cap=None,
                timeout_s=None) -> dict:
         info = backend.status()
@@ -824,4 +915,5 @@ def build_handlers(backend, cfg: dict, jobs, *,
         raise JsonRpcError(-32603, "job 工具未注册（内部错误）")
 
     return {"ask": ask, "chat": chat, "extract": extract,
-            "batch": batch, "status": status, "job": job_tool}
+            "batch": batch, "transcribe": transcribe,
+            "status": status, "job": job_tool}

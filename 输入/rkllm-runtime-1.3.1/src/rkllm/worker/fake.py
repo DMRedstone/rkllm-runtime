@@ -30,11 +30,17 @@ class FakeEngine:
         self._destroyed = False
 
     def stream(self, prompt, role="user", enable_thinking=False,
-               sampling=None, max_new_tokens=None, cache_hint=True, lora=None):
+               sampling=None, max_new_tokens=None, cache_hint=True, lora=None,
+               images=None):
         self._turns += 1
         if self.system_prompt:
             prompt = "%s\n\n%s" % (self.system_prompt, prompt)
+        # 多模态（A5）：fake 引擎不加载视觉编码器，但必须接受 images 参数
+        # （帧协议会透传），并在回显里标出图片数，便于端到端测试断言。
+        image_count = len(images or ())
         answer = "answer %d to: %s" % (self._turns, prompt)
+        if image_count:
+            answer += " [images=%d]" % image_count
         # 与真 runtime 同口径给出非固定 perf：prompt 按 UTF-8 字节/3 保守折算，
         # 输出按 4 字符/token 粗估。目的不是精确，而是让 golden 基线能反映
         # prompt/输出长度变化，而不是永远锁死 (3, 9)。
@@ -65,10 +71,12 @@ class GateEngine(FakeEngine):
         self.release = threading.Event()
 
     def stream(self, prompt, role="user", enable_thinking=False,
-               sampling=None, max_new_tokens=None, cache_hint=True, lora=None):
+               sampling=None, max_new_tokens=None, cache_hint=True, lora=None,
+               images=None):
         self.started.set()
         self.release.wait(15)
         return FakeEngine.stream(self, prompt, role=role, cache_hint=cache_hint,
                                  enable_thinking=enable_thinking,
                                  sampling=sampling,
-                                 max_new_tokens=max_new_tokens)
+                                 max_new_tokens=max_new_tokens,
+                                 images=images)

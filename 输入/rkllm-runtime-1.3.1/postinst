@@ -29,6 +29,54 @@ case "$1" in
         if command -v ldconfig >/dev/null 2>&1; then
             ldconfig
         fi
+        # ---- 语音依赖：sherpa-onnx（pip，§3.3.2/§3.4.2）--------------------
+        # sherpa-onnx 没有进入任何发行版仓库（Debian 12/13、Ubuntu 22.04/26.04
+        # 均无），只能 pip 安装；直接装系统 Python、不建 venv、不自研安装子命令。
+        # PIP_BREAK_SYSTEM_PACKAGES=1 兼容 Debian 12+ 的 PEP 668（Ubuntu 22.04
+        # 的 pip 22 忽略该变量，但那条路径本来就允许装系统 Python）。
+        # 失败必须让 dpkg 配置失败（apt --fix-broken install 可重试），不能静默
+        # 跳过——asr.enabled 默认 true，装不上 sherpa 时语音端点运行期才报错。
+        SHERPA_VERSION=2.0.3
+        if command -v python3 >/dev/null 2>&1; then
+            if python3 -c "import sherpa_onnx, sys; sys.exit(0 if sherpa_onnx.__version__ == '$SHERPA_VERSION' else 1)" >/dev/null 2>&1; then
+                echo "rkllm-runtime: sherpa-onnx $SHERPA_VERSION 已安装，跳过 pip"
+            else
+                # 离线安装：把 wheel 放到该目录（sherpa-onnx + sherpa-onnx-core）
+                SHERPA_WHEELS="/usr/share/@PACKAGE@/wheels"
+                if [ -d "$SHERPA_WHEELS" ] \
+                   && ls "$SHERPA_WHEELS"/sherpa_onnx-*.whl >/dev/null 2>&1; then
+                    echo "rkllm-runtime: 从离线 wheel 目录安装 sherpa-onnx..." >&2
+                    if ! PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install \
+                            --no-cache-dir --disable-pip-version-check \
+                            --no-index --find-links "$SHERPA_WHEELS" \
+                            "sherpa-onnx==$SHERPA_VERSION"; then
+                        echo "rkllm-runtime: 错误：从 $SHERPA_WHEELS 安装 sherpa-onnx 失败。" >&2
+                        echo "  可运行 apt --fix-broken install 重试，或手工安装后重配。" >&2
+                        exit 1
+                    fi
+                else
+                    echo "rkllm-runtime: 正在用 pip 安装 sherpa-onnx==$SHERPA_VERSION（首次安装需要联网）..." >&2
+                    if ! PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install \
+                            --no-cache-dir --disable-pip-version-check \
+                            "sherpa-onnx==$SHERPA_VERSION"; then
+                        echo "rkllm-runtime: 错误：pip install sherpa-onnx==$SHERPA_VERSION 失败。" >&2
+                        echo "  请检查网络/pip 源后运行 apt --fix-broken install 重试；" >&2
+                        echo "  或设置 asr.enabled=false 只用文本功能。" >&2
+                        exit 1
+                    fi
+                fi
+            fi
+            # 安装后的 import 校验：模块能导入才算配置成功（§3.3.3 B1）。
+            if ! python3 -c 'import sherpa_onnx' >/dev/null 2>&1; then
+                echo "rkllm-runtime: 错误：sherpa-onnx 安装后仍无法 import。" >&2
+                echo "  用 'python3 -c \"import sherpa_onnx\"' 定位问题；" >&2
+                echo "  修复后运行 'dpkg --configure -a' 重试。" >&2
+                exit 1
+            fi
+        else
+            echo "rkllm-runtime: 错误：找不到 python3，无法安装 ASR 依赖 sherpa-onnx。" >&2
+            exit 1
+        fi
         # Make the shipped rkllm-server.service known to systemd. The unit is NOT
         # enabled and NOT started here: whether an API server should run is the
         # operator's call, and enabling creates a symlink outside this package's

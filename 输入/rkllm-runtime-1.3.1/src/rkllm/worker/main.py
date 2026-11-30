@@ -25,7 +25,8 @@ import time
 
 from .frames import (OP_ABORT, OP_END, OP_ERROR, OP_HEARTBEAT, OP_PING,
                      OP_READY, OP_RUN, OP_SHUTDOWN, OP_STATE, OP_TOKEN,
-                     PROTOCOL_VERSION, FrameError, read_frame, write_frame)
+                     PROTOCOL_VERSION, FrameError, normalize_images,
+                     read_frame, write_frame)
 
 
 class Worker:
@@ -170,6 +171,17 @@ class Worker:
                 pre_aborted = req_id in self._aborted_ids
             try:
                 params = frame.get("params") or {}
+                # 多模态（A5）：run 帧只带图片路径；畸形列表按请求级错误回
+                # error 帧，不重启 worker（与"图片不可解码"同层）。
+                try:
+                    images = normalize_images(params.get("images"))
+                except FrameError as exc:
+                    self._send(wfile, {"op": OP_ERROR, "id": req_id,
+                                       "message": str(exc)[:500]})
+                    # 尚未进入推理，但要清 active id，否则下一次 abort 会命中
+                    # 这条已失败的请求。
+                    self._finish_run(req_id)
+                    continue
                 # 进度/起点必须在置位 _infer_active 之前写好：心跳线程已置位后
                 # 立即可能读这两个字段（P1-1 的续命依据）。
                 self._progress = 0
@@ -191,7 +203,8 @@ class Worker:
                                 sampling=params.get("sampling"),
                                 max_new_tokens=params.get("max_new_tokens"),
                                 cache_hint=bool(params.get("cache_hint", True)),
-                                lora=params.get("lora")):
+                                lora=params.get("lora"),
+                                images=images):
                             if self._abort_pending(req_id):
                                 aborted = True
                                 break
@@ -351,6 +364,17 @@ class Worker:
                     ready.update({"lib_sha256": fingerprint.get("sha256"),
                                   "lib_size": fingerprint.get("size"),
                                   "lib_path": fingerprint.get("path")})
+                # 多模态（A5/A6）：视觉编码器在加载期已初始化，把探测到的
+                # n_image_tokens/embed_size 交给 server 的 /v1/capabilities。
+                vision_info = None
+                if hasattr(self.engine, "vision_info"):
+                    try:
+                        vision_info = self.engine.vision_info()
+                    except Exception as exc:      # noqa: BLE001 - 诊断信息可选
+                        logging.getLogger(__name__).warning(
+                            "vision_info failed: %r", exc)
+                if vision_info:
+                    ready["vision"] = vision_info
                 self._send(wfile, ready)
                 first = False
             self.serve_connection(conn)
@@ -374,7 +398,10 @@ def build_engine(args):
                       context_len=args.context, max_new_tokens=args.max_tokens,
                       keep_history=not args.no_history, threads=args.threads,
                       prompt_cache=cache,
-                      lora_paths=getattr(args, "lora_path", []) or [])
+                      lora_paths=getattr(args, "lora_path", []) or [],
+                      vision_encoder_path=getattr(args, "vision_model", "") or "",
+                      vision_device=getattr(args, "vision_device", "auto") or "auto",
+                      vision_lib=getattr(args, "vision_lib", "") or None)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -400,6 +427,17 @@ def main(argv: list[str] | None = None) -> int:
                         help="前缀缓存接管单槽的相似度阈值（cache.similarity）")
     parser.add_argument("--lora-path", action="append", default=[],
                         help="LoRA adapter 文件（可重复）；名字取文件名 stem")
+    # 多模态（A5）：model.vision_encoder_path / model.vision_device 由 server
+    # 侧 cli_engine 从配置读出后下发；空 = 禁用图像输入（纯文本部署零开销）。
+    parser.add_argument("--vision-model", default="",
+                        help="视觉编码器 .rknn 路径（model.vision_encoder_path）；"
+                             "空=禁用多模态")
+    parser.add_argument("--vision-device", default="auto",
+                        choices=("auto", "1", "2", "3"),
+                        help="视觉编码器 NPU core mask（model.vision_device）")
+    parser.add_argument("--vision-lib", default="",
+                        help="libimgenc.so 路径（默认按标准安装路径查找；"
+                             "测试/开发可用 RKLLM_VISION_LIB）")
     parser.add_argument("--delay", type=float, default=0.0,
                         help="fake 引擎每 token 延迟（压测/演示）")
     parser.add_argument("--heartbeat-interval", type=float, default=5.0,

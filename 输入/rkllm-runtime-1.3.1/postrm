@@ -23,6 +23,25 @@ case "$1" in
         rm -f @SERVER_DEFAULTS@
         rm -f @SERVER_DROPIN@
         rmdir @SERVER_DROPIN_DIR@ 2>/dev/null || true
+        # ---- 语音依赖反装：postinst 用 pip 装的 sherpa-onnx（§3.4.2）--------
+        # 这两个包不在 dpkg 文件清单里，卸载不清理会留在系统 Python 的
+        # dist-packages（以及 root 的 /usr/local 下）。upgrade 分支不动它。
+        # 目标系统是专用清洁安装，不存在误删他人 pip 包的风险。
+        if command -v python3 >/dev/null 2>&1; then
+            PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip uninstall -y \
+                --no-input sherpa-onnx sherpa-onnx-core \
+                >/dev/null 2>&1 || true
+            # pip 卸载失败/残留：只清本包会装的确定路径（含 __pycache__），
+            # 然后再删随之变空的 dist-packages 子目录与目录本身（maxdepth 1
+            # 不会删 dist-packages 根）。不用 rm -rf 通配，避免误伤。
+            for site in /usr/local/lib/python3.*/dist-packages; do
+                [ -d "$site" ] || continue
+                rm -rf "$site"/sherpa_onnx "$site"/sherpa_onnx-*.dist-info \
+                       "$site"/sherpa_onnx_core "$site"/sherpa_onnx_core-*.dist-info \
+                       2>/dev/null || true
+                find "$site" -maxdepth 1 -type d -empty -delete 2>/dev/null || true
+            done
+        fi
         # Runtime 会在包目录旁写 __pycache__（1.3.1-16 已用
         # PYTHONDONTWRITEBYTECODE 禁止新写），它们不在 dpkg 文件清单里，
         # 不清理会让 /usr/lib/rkllm 在卸载后残留。只动本包私有目录，且只删

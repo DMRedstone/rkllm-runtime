@@ -123,6 +123,14 @@ SERVER_DROPIN = SERVER_DROPIN_DIR + "/10-model.conf"
 SERVER_EXAMPLE = "/etc/default/rkllm-server-example"
 CONFFILE_PATHS = (SERVER_DEFAULTS, SERVER_DROPIN)
 
+# 视觉编码器（A2）：libimgenc.so 由 工具/编译工具链/build_imgenc.sh 交叉编译/板端
+# 编译产出（二进制不入库，.gitignore 忽略 工具/prebuilt/）。打包时安装到私有库
+# 目录 /usr/lib/<package>/，与 librknnrt.so 同目录（ld.so.conf 已包含该目录）。
+# 缺失时**拒绝打包**（除非显式 --skip-imgenc，仅用于不装视觉功能的开发调试；
+# verify_deb 会因此判 FAIL）。
+IMGENCLIB_NAME = "libimgenc.so"
+PREBUILT_IMGENCLIB = ROOT / "prebuilt" / IMGENCLIB_NAME
+
 FILE_MODE = 0o644
 EXEC_MODE = 0o755
 DIR_MODE = 0o755
@@ -161,6 +169,8 @@ class BuildContext:
     docdir: str = ""
     version: str = ""
     subst: dict = field(default_factory=dict)
+    # 视觉编码器预编译产物（None = --skip-imgenc，仅开发调试）
+    imgenclib: Path | None = None
 
     def finalize(self):
         meta = ARCHITECTURES[self.arch]
@@ -512,6 +522,22 @@ def stage(ctx: BuildContext, source_tarball: Path) -> tuple[list[Shipped], dict]
         add(f"{new_pkg}/{rel}", path.read_bytes(), FILE_MODE,
             f"src/rkllm/{rel}", "新栈模块树(FastAPI 服务端/worker/agent)")
 
+    # --- 视觉编码器 libimgenc.so（A2，静态链接 OpenCV 3.4.5 的板端 .so）-----
+    # 二进制不入库：构建机先跑 工具/编译工具链/build_imgenc.sh（交叉编译或
+    # 板端编译），make_deb 只负责打包与校验。与 librknnrt.so 同放私有库目录，
+    # /etc/ld.so.conf.d/<package>.conf 已包含该目录，worker ctypes 可直接加载。
+    if ctx.imgenclib is not None:
+        blob = ctx.imgenclib.read_bytes()
+        if not blob.startswith(b"\x7fELF"):
+            raise SystemExit(
+                f"{ctx.imgenclib} 不是 ELF 文件（可能构建失败或下错了文件）")
+        add(f"{ctx.privlibdir}/{IMGENCLIB_NAME}", blob, EXEC_MODE,
+            "工具/prebuilt/libimgenc.so",
+            "视觉编码器（Qwen3.5 配对 .rknn；静态链接 OpenCV 3.4.5，"
+            "由 build_imgenc.sh 产出）")
+    else:
+        print("  警告：--skip-imgenc：不打包 libimgenc.so（verify_deb 将判 FAIL）")
+
     items = sorted(files.values(), key=lambda f: f.dest)
     return items, {"dropped": classifier.dropped, "dropped_bytes": classifier.dropped_bytes}
 
@@ -763,6 +789,9 @@ def main() -> int:
     ap.add_argument("--packer", choices=("dpkg", "ar"), default="dpkg",
                     help="dpkg: 调 dpkg-deb --build（默认，格式权威）；"
                          "ar: 自写 ar+tar 组装（无 dpkg-deb 时的回退）")
+    ap.add_argument("--skip-imgenc", action="store_true",
+                    help="不打包视觉编码器 libimgenc.so（仅开发调试；正式发布"
+                         "必须去掉该参数，verify_deb 会因缺文件判 FAIL）")
     args = ap.parse_args()
 
     if args.revision != DEFAULT_REVISION:
@@ -776,9 +805,24 @@ def main() -> int:
         raise SystemExit(f"source tarball not found: {source_path}")
 
     epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
+    # 多模态前置检查（A2 打包要求）：缺 libimgenc.so 时直接报错并提示构建脚本，
+    # 而不是打出一个"服务能装但图像请求 400/500"的残缺 deb。
+    imgenclib = None
+    if not args.skip_imgenc:
+        if not PREBUILT_IMGENCLIB.is_file():
+            raise SystemExit(
+                f"缺少视觉编码器 {PREBUILT_IMGENCLIB}\n"
+                "  先构建：工具/编译工具链/build_imgenc.sh"
+                "（WSL/CI 交叉编译，或 aarch64 板端原生编译）\n"
+                "  产物默认写到 工具/prebuilt/libimgenc.so（不入库）。\n"
+                "  仅本机开发调试、明确不需要视觉功能时可加 --skip-imgenc，"
+                "但 verify_deb 会判 FAIL。")
+        imgenclib = PREBUILT_IMGENCLIB
+        print(f"  视觉编码器：{imgenclib}（{imgenclib.stat().st_size/1048576:.1f} MB, "
+              f"sha256={hashlib.sha256(imgenclib.read_bytes()).hexdigest()[:16]}…）")
     ctx = BuildContext(arch=args.arch, package=args.package, upstream_version=UPSTREAM_VERSION,
                        revision=args.revision, maintainer=args.maintainer,
-                       profile=args.profile, epoch=epoch)
+                       profile=args.profile, epoch=epoch, imgenclib=imgenclib)
     ctx.finalize()
 
     items, stats = stage(ctx, source_path)

@@ -11,15 +11,35 @@ import gzip
 import hashlib
 import io
 import lzma
+import platform
 import posixpath
 import re
+import shutil
+import struct
+import subprocess
 import sys
 import tarfile
+import tempfile
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# 视觉编码器（A2/A6）：libimgenc.so 的 ELF 自检。
+# verify_deb 在 x86 主机上跑（无 qemu），不能依赖 ldd 解析 aarch64 的动态库；
+# 因此直接解析 ELF 的 PT_DYNAMIC/DT_NEEDED 做静态等价检查，只有在
+# platform.machine()==aarch64（板端或原生 CI）时才额外跑 ldd 查 "not found"。
+IMGENCLIB_REL = "usr/lib/%(package)s/libimgenc.so"
+ELF_MACHINE_AARCH64 = 183
+# 允许出现在 DT_NEEDED 里的系统库 / 同包私有库（静态链接 OpenCV 后不应再有
+# libopencv_*）。列表按实测（libimgenc.so 只依赖 librknnrt + libstdc++/libc/
+# libm/libgcc_s）。
+ELF_ALLOWED_NEEDED = {
+    "librknnrt.so", "libstdc++.so.6", "libm.so.6", "libgcc_s.so.1",
+    "libc.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
+    "ld-linux-aarch64.so.1", "libz.so.1",
+}
 
 VALID_SECTIONS = {"libs", "devel", "utils", "misc", "doc", "python", "science"}
 REQUIRED_FIELDS = ["Package", "Version", "Architecture", "Maintainer",
@@ -55,6 +75,191 @@ def ok(check: str, message: str = "") -> None:
 
 def warn(check: str, message: str) -> None:
     record("WARN", check, message)
+
+
+# ---------------------------------------------------------------- 维护脚本策略
+# postinst/postrm 的"残留风险"检查允许两类**设计明确要求**的例外：
+#   1. postinst 用系统 pip 安装 sherpa-onnx（待办事项 §3.3/§3.4.2：apt 无该包，
+#      只能 pip；固定版本 + PEP 668 变量 + 装后 import 校验）；
+#   2. postrm 卸载时清理 pip 装到 /usr/local/lib/python3/dist-packages 的
+#      sherpa_onnx 目录（不在 dpkg 清单里，不清理会残留）。
+# 其它任何 pip install / rm -rf 仍然 FAIL——不能把"允许"放宽成任意命令。
+SANCTIONED_PIP_INSTALL_RE = re.compile(
+    r"PIP_BREAK_SYSTEM_PACKAGES=1\s+python3\s+-m\s+pip\s+install\b")
+SANCTIONED_POSTRM_RM_RE = re.compile(r'"\$site"/sherpa_onnx')
+
+
+def residue_risks(script: str, code: str) -> list[str]:
+    """检查维护脚本里的危险操作（按上面的例外策略），返回问题列表。"""
+    issues: list[str] = []
+    joined = code.replace("\\\n", " ")
+    lines = [line.strip() for line in joined.splitlines() if line.strip()]
+    for risky in ("rm -rf", "rm -fr", "mkdir -p /usr", "> /etc/", "useradd",
+                  "apt-get", "curl ", "wget "):
+        hits = [line for line in lines if risky in line.lower()]
+        if not hits:
+            continue
+        if script == "./postrm" and risky in ("rm -rf", "rm -fr"):
+            bad = [line for line in hits if not SANCTIONED_POSTRM_RM_RE.search(line)]
+            if bad:
+                issues.append(f"contains {risky!r} outside the sanctioned "
+                              f"sherpa-onnx cleanup: {bad[0][:80]}")
+            continue
+        issues.append(f"contains {risky!r}")
+    for line in lines:
+        # echo/printf 只是给运维看的提示文案（会提到 pip install / rm 等词），
+        # 不是可执行语句；真正的命令才检查。
+        if re.match(r"^(echo|printf)\b", line):
+            continue
+        if "pip install" not in line and "pip3 install" not in line:
+            continue
+        if script != "./postinst":
+            issues.append("pip install outside postinst: %s" % line[:80])
+            continue
+        if not SANCTIONED_PIP_INSTALL_RE.search(line):
+            issues.append("unsanctioned pip install (must be "
+                          "PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install): "
+                          + line[:80])
+            continue
+        if "--no-cache-dir" not in line:
+            issues.append("pip install without --no-cache-dir: " + line[:80])
+        if "sherpa-onnx==" not in line and "--no-index" not in line:
+            issues.append("pip install not version-pinned: " + line[:80])
+    if script == "./postinst" and SANCTIONED_PIP_INSTALL_RE.search(joined):
+        if "import sherpa_onnx" not in joined:
+            issues.append("pip-installed ASR dependency is not import-verified")
+    return issues
+
+
+# ---------------------------------------------------------------- ELF 检查
+def parse_elf_dynamic(data: bytes) -> dict | None:
+    """最小 ELF64-LE 解析：返回 {machine, type, needed[]}，失败返回 None。
+
+    只解析 libimgenc.so 需要的字段——不引入 pyelftools 依赖（verify_deb 一直
+    是纯 stdlib）。
+    """
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        return None
+    if data[4] != 2 or data[5] != 1:        # 64-bit, little-endian
+        return None
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    e_phoff = struct.unpack_from("<Q", data, 32)[0]
+    e_phentsize = struct.unpack_from("<H", data, 54)[0]
+    e_phnum = struct.unpack_from("<H", data, 56)[0]
+    if e_phentsize < 56 or e_phoff + e_phnum * e_phentsize > len(data):
+        return None
+    phdrs = []
+    for index in range(e_phnum):
+        offset = e_phoff + index * e_phentsize
+        p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, _memsz, _align = \
+            struct.unpack_from("<IIQQQQQQ", data, offset)
+        phdrs.append((p_type, p_offset, p_vaddr, p_filesz))
+    dynamic = next((entry for entry in phdrs if entry[0] == 2), None)  # PT_DYNAMIC
+    if dynamic is None:
+        return None
+    entries = []
+    offset = dynamic[1]
+    while offset + 16 <= len(data):
+        tag, value = struct.unpack_from("<qQ", data, offset)
+        offset += 16
+        if tag == 0:
+            break
+        entries.append((tag, value))
+    needed_offsets = [value for tag, value in entries if tag == 1]     # DT_NEEDED
+    strtab_vaddr = next((value for tag, value in entries if tag == 5), None)
+    if not needed_offsets or strtab_vaddr is None:
+        return {"machine": e_machine, "type": e_type, "needed": []}
+    strtab_offset = None
+    for p_type, p_offset, p_vaddr, p_filesz in phdrs:
+        if p_type == 1 and p_vaddr <= strtab_vaddr < p_vaddr + p_filesz:  # PT_LOAD
+            strtab_offset = p_offset + (strtab_vaddr - p_vaddr)
+            break
+    if strtab_offset is None:
+        return None
+    needed = []
+    for rel in needed_offsets:
+        start = strtab_offset + rel
+        end = data.find(b"\0", start)
+        if start >= len(data) or end < 0:
+            return None
+        needed.append(data[start:end].decode("ascii", "replace"))
+    return {"machine": e_machine, "type": e_type, "needed": needed}
+
+
+def ldd_not_found(data: bytes) -> list[str] | None:
+    """在 aarch64 主机上真正跑 ldd；其它架构返回 None（用 ELF 静态检查代替）。"""
+    if platform.machine() not in ("aarch64", "arm64"):
+        return None
+    ldd = shutil.which("ldd")
+    if not ldd:
+        return None
+    handle = tempfile.NamedTemporaryFile(prefix="verify-imgenc-", suffix=".so",
+                                         delete=False)
+    try:
+        handle.write(data)
+        handle.close()
+        Path(handle.name).chmod(0o755)
+        proc = subprocess.run([ldd, handle.name], capture_output=True,
+                              text=True, timeout=30)
+        missing = []
+        for line in (proc.stdout or "").splitlines():
+            if "not found" in line:
+                missing.append(line.strip())
+        return missing
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        try:
+            Path(handle.name).unlink()
+        except OSError:
+            pass
+
+
+def check_imgenc(regulars: dict, tf, package: str) -> None:
+    """视觉编码器 libimgenc.so：存在、ELF 架构/类型、静态链接、无 not found。"""
+    rel = IMGENCLIB_REL % {"package": package}
+    if rel not in regulars:
+        fail("imgenc shipped", f"/{rel} 缺失（视觉多模态不可用；"
+                               "make_deb 需先 build_imgenc.sh 且不能 --skip-imgenc）")
+        return
+    ok("imgenc shipped", f"/{rel}")
+    member = regulars[rel]
+    if member.mode & 0o777 != 0o755:
+        fail("imgenc mode", f"{oct(member.mode & 0o777)} != 0755")
+    else:
+        ok("imgenc mode", "0755")
+    data = tf.extractfile(member).read()
+    if len(data) < 1024 * 1024:
+        warn("imgenc size", f"{len(data)} bytes 偏小（静态 OpenCV 产物通常 >3 MB）")
+    info = parse_elf_dynamic(data)
+    if info is None:
+        fail("imgenc ELF", "不是可解析的 ELF64-LE 动态库")
+        return
+    if info["machine"] != ELF_MACHINE_AARCH64:
+        fail("imgenc ELF", f"machine={info['machine']}，期望 AArch64({ELF_MACHINE_AARCH64})")
+    elif info["type"] != 3:                 # ET_DYN
+        fail("imgenc ELF", f"e_type={info['type']}，期望 ET_DYN(3)")
+    else:
+        ok("imgenc ELF", "AArch64 ET_DYN")
+    needed = list(info["needed"])
+    unexpected = [name for name in needed if name not in ELF_ALLOWED_NEEDED]
+    if unexpected:
+        fail("imgenc NEEDED", "非预期动态依赖：%s" % unexpected[:6])
+    else:
+        ok("imgenc NEEDED", "仅系统库 + librknnrt.so：%s" % ", ".join(needed))
+    opencv = [name for name in needed if "opencv" in name]
+    if opencv:
+        fail("imgenc static link", "OpenCV 未静态链接：%s" % opencv)
+    else:
+        ok("imgenc static link", "DT_NEEDED 不含 libopencv_*（3.4.5 已静态链接）")
+    missing = ldd_not_found(data)
+    if missing is None:
+        record("INFO", "imgenc ldd",
+               "跳过运行时 ldd（非 aarch64 主机）；已用 DT_NEEDED 静态核对")
+    elif missing:
+        fail("imgenc ldd", "运行时依赖缺失：%s" % "; ".join(missing[:5]))
+    else:
+        ok("imgenc ldd", "ldd 无 not found")
 
 
 # ---------------------------------------------------------------- changelog
@@ -455,14 +660,14 @@ def check_control(members: dict[str, bytes]) -> dict:
                 ok(f"{script} strictness", "set -e present")
             # scan executable statements only - comments may legitimately mention these
             code = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
-            lowered = code.lower()
-            # `rm -f <the declared conffile>` is the one deliberate exception and
-            # is checked separately below ("postrm deletes the conffile"); a
-            # recursive rm or a write into /etc is never acceptable.
-            for risky in ("rm -rf", "rm -fr", "mkdir -p /usr", "> /etc/", "useradd",
-                          "apt-get", "pip install", "curl ", "wget "):
-                if risky in lowered:
-                    fail(f"{script} residue risk", f"contains {risky!r}")
+            # 危险命令策略见 residue_risks()：postinst 的 sherpa-onnx pip 安装与
+            # postrm 的 sherpa_onnx 目录清理是设计明确要求的两个例外。
+            residue_issues = residue_risks(script, code)
+            if residue_issues:
+                fail(f"{script} residue risk", "; ".join(residue_issues[:3]))
+            else:
+                ok(f"{script} residue risk", "no filesystem mutation outside dpkg "
+                                             "(sanctioned pip install/uninstall excepted)")
             # systemctl is acceptable only for refreshing caches, for stopping a
             # service before the package goes away, and for bouncing a service
             # the operator already started. Enabling or starting a unit would
@@ -482,7 +687,6 @@ def check_control(members: dict[str, bytes]) -> dict:
                      "the operator never started")
             # deb-systemd-helper is the standard way to *undo* an operator's
             # `systemctl enable`, which is exactly what we want on removal.
-            ok(f"{script} residue risk", "no filesystem mutation outside dpkg")
             if script == "./postrm":
                 # dpkg keeps conffiles when a package is merely removed and only
                 # deletes them on purge. This package promises that removing it
@@ -564,6 +768,15 @@ def check_control(members: dict[str, bytes]) -> dict:
             if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*(:[a-z0-9]+)?( \(.*\))?", dep):
                 fail("control Depends", f"malformed dependency {dep!r}")
         ok("control Depends", depends)
+        # 语音（待办事项 §3.3/§3.4.1）：sherpa-onnx 只能 pip 安装，postinst 用
+        # `python3 -m pip` 需要 python3-pip 声明，否则清洗过的系统上装到一半失败。
+        dep_names = {part.split("(")[0].split(":")[0].strip()
+                     for part in depends.split(",") if part.strip()}
+        if "python3-pip" in dep_names:
+            ok("control Depends python3-pip", "pip 可用（postinst 安装 sherpa-onnx）")
+        else:
+            fail("control Depends python3-pip",
+                 "missing python3-pip: postinst 的 pip 安装会在干净系统上失败")
         homepage = fields.get("Homepage", "").strip()
         if homepage != EXPECTED_HOMEPAGE:
             fail("control Homepage",
@@ -576,8 +789,12 @@ def check_control(members: dict[str, bytes]) -> dict:
         if stale:
             fail("control Suggests",
                  "python3-flask is a legacy-stack leftover; the service uses FastAPI")
+        elif "ffmpeg" in suggests:
+            ok("control Suggests", suggests + "（ffmpeg 用于非 wav 音频）")
         else:
-            ok("control Suggests", suggests or "(none)")
+            warn("control Suggests",
+                 "no ffmpeg: 非 wav 音频输入将明确报错（设计 §3.3.3/B2 允许，"
+                 "但建议保留）")
         md5_member = control_files.get("./md5sums")
         md5_map = {}
         if md5_member is not None:
@@ -722,6 +939,9 @@ def check_data(members: dict[str, bytes], control_info: dict) -> None:
                 ok("expected file", path)
             else:
                 fail("expected file", f"{path} missing ({why})")
+
+        # --- 视觉编码器 libimgenc.so（A2/hermetic 检查）-----------------------
+        check_imgenc(regulars, tf, control_info["fields"].get("Package", "rkllm-runtime"))
 
         # --- /usr/bin/rkllm: the user facing front end -----------------------
         cli_rel = "usr/bin/rkllm"
@@ -1072,8 +1292,10 @@ def simulate_removal(members: dict[str, bytes]) -> None:
         record("INFO", "removal: package-private dirs removed with the package",
                ", ".join(private))
     record("INFO", "removal: files tracked by dpkg", f"{len(owned_files)} entries, " +
-           "nothing is ever written outside this list (postinst/postrm only run ldconfig "
-           "and unlink the service conffiles (main + .d) on remove as well as purge)")
+           "nothing is ever written outside this list, except the sanctioned "
+           "system-pip sherpa-onnx install (postinst) which postrm uninstalls and "
+           "cleans up; postinst/postrm also run ldconfig and unlink the service "
+           "conffiles (main + .d) on remove as well as purge")
 
 
 def main() -> int:

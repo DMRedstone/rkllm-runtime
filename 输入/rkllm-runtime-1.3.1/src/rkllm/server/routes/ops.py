@@ -199,14 +199,18 @@ def capabilities(request: Request):
     """机器可读能力表（F11/G5：单一事实源 caps.py）。"""
     svc = _svc(request)
     sup = svc.supervisor
-    view = dict(caps.CAPS)
+    # P2/多模态（A6）：静态 CAPS 是"构建目标态"，部署里能否用取决于配置
+    # （视觉编码器未配置时 image_url 必须降级 unsupported）。caps.capabilities()
+    # 负责这层收敛；退化到 CAPS 只用于旧 caps.py（无该函数）。
+    view = (caps.capabilities(getattr(svc, "cfg", None))
+            if hasattr(caps, "capabilities") else dict(caps.CAPS))
     view["model"] = {"name": svc.model_name,
                      "class": svc.model_class,
                      "context_len": svc.context_len,
                      "state": sup.state if sup else "none"}
     # limits 必须反映**实际生效**的配置（M-8）：它是客户端计算请求预算的唯一
     # 依据，报出与行为不符的容量会让客户端在真正发请求时收到 400/503。
-    limits = dict(caps.LIMITS)
+    limits = dict(view.get("limits") or caps.LIMITS)
     q = getattr(svc, "queue", None)
     limits.update({
         "context_len": svc.context_len,
@@ -218,6 +222,14 @@ def capabilities(request: Request):
         "request_timeout_s": (int(q.wait_timeout_s) if q
                               else limits.get("request_timeout_s", 0)),
     })
+    # 多模态（A6）：视觉编码器加载后由 worker 在 ready 帧报回真实尺寸，
+    # 覆盖 caps.LIMITS 里的静态兜底 0（"运行时探测覆盖"）。
+    vision = getattr(sup, "vision_info", None) if sup is not None else None
+    if vision:
+        for key in ("n_image_tokens", "embed_size", "model_width",
+                    "model_height"):
+            if vision.get(key) is not None:
+                limits[key] = int(vision[key])
     view["limits"] = limits
     return view
 

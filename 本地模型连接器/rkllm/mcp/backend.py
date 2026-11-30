@@ -67,17 +67,43 @@ class BackendError(Exception):
 
 # HTTP 状态码 → 语义 kind（P2.5：400/401/流错误不再统一 -32603）
 _HTTP_KIND = {
-    400: "bad_request", 422: "bad_request",
+    400: "bad_request", 415: "bad_request", 422: "bad_request",
     401: "auth", 403: "auth",
     404: "not_found",
     429: "rate_limited",
+    501: "unsupported",       # 板端未启用该能力（如 asr.enabled=false）
     503: "busy",
 }
 # 这些 kind 是可重试的临时状态：上层回 isError + retryAfter，而不是内部错误
 RETRYABLE_KINDS = frozenset({"busy", "loading", "rate_limited"})
 # 这些 kind 是"有语义"的板端失败：上层回结构化 isError（不是 -32603）
 SEMANTIC_KINDS = frozenset({"bad_request", "auth", "not_found", "stream",
-                            "upstream", "http"}) | RETRYABLE_KINDS
+                            "unsupported", "upstream", "http",
+                            "busy", "loading", "rate_limited"})
+
+
+def _build_multipart(boundary: str, fields: list[tuple[str, str]], *,
+                     file_field: str, filename: str,
+                     file_bytes: bytes) -> bytes:
+    """拼 multipart/form-data 请求体（纯标准库；语音转写用）。
+
+    字段值按 UTF-8 编码；文件部件带 Content-Type: application/octet-stream
+    （板端按字节嗅探 RIFF，不依赖扩展名）。
+    """
+    out = bytearray()
+    marker = b"--" + boundary.encode("ascii")
+    for name, value in fields:
+        out += marker + b"\r\n"
+        out += ('Content-Disposition: form-data; name="%s"\r\n\r\n'
+                % name).encode("utf-8")
+        out += str(value).encode("utf-8") + b"\r\n"
+    out += marker + b"\r\n"
+    out += ('Content-Disposition: form-data; name="%s"; filename="%s"\r\n'
+            % (file_field, filename.replace('"', "_"))).encode("utf-8")
+    out += b"Content-Type: application/octet-stream\r\n\r\n"
+    out += file_bytes + b"\r\n"
+    out += marker + b"--\r\n"
+    return bytes(out)
 
 
 def _parse_retry_after(resp) -> int | None:
@@ -105,6 +131,7 @@ def _http_error(status: int, detail: str, resp) -> BackendError:
         "not_found": "板端端点不存在",
         "rate_limited": "板端限流",
         "busy": "模型忙",
+        "unsupported": "板端未启用该能力",
         "upstream": "板端服务错误",
         "http": "板端 HTTP 错误",
     }.get(kind, "板端 HTTP 错误")
@@ -174,13 +201,14 @@ class HttpBackend:
                 pass
 
     def _request(self, path: str, body: bytes,
-                 timeout_s: float | None = None):
+                 timeout_s: float | None = None,
+                 content_type: str = "application/json"):
         """POST 到板端并返回 `HTTPResponse`（复用 keep-alive 连接）。
 
         首次失败可能是复用的空闲连接已被对端关闭（keep-alive idle 超时），
         重建连接重试一次；仍失败才报不可达。
         """
-        headers = {"Content-Type": "application/json",
+        headers = {"Content-Type": content_type,
                    "Accept": "text/event-stream",
                    **({"Authorization": "Bearer " + self.api_key}
                       if self.api_key else {})}
@@ -417,6 +445,59 @@ class HttpBackend:
             return {"state": "unreachable", "error_kind": "os",
                     "detail": str(exc)[:200]}
 
+    # -- 语音转写（板端 /v1/audio/transcriptions，多模态 §3.3 B4/B5）----------
+    def transcribe(self, audio: bytes, *, filename: str = "audio.wav",
+                   language: str = "", response_format: str = "json",
+                   timeout_s: float | None = None) -> dict:
+        """把音频字节 POST 到板端转写端点，返回 {"text","language","duration_s"}。
+
+        板端是 multipart/form-data；连接器用标准库自己拼（不引入 requests）。
+        `response_format=text` 时板端回纯文本，这里统一归一成 {"text": ...}，
+        工具层只关心文本。
+
+        错误统一走 `_http_error`（400/415/422/501/503 都带语义 kind）：
+        501 = 板端 asr.enabled=false（能力未启用），503 = 暂时不可用。
+        """
+        if not isinstance(audio, (bytes, bytearray)) or not audio:
+            raise BackendError("音频为空", kind="bad_request")
+        boundary = "----rkllm-mcp-%s" % __import__("uuid").uuid4().hex
+        fields: list[tuple[str, str]] = [
+            ("model", "rkllm"),
+            ("response_format", response_format or "json"),
+        ]
+        if language and language != "auto":
+            fields.append(("language", language))
+        body = _build_multipart(boundary, fields,
+                                file_field="file", filename=filename,
+                                file_bytes=bytes(audio))
+        deadline = float(timeout_s or self.timeout_s)
+        resp = self._request(
+            "/audio/transcriptions", body, timeout_s=deadline,
+            content_type="multipart/form-data; boundary=" + boundary)
+        if resp.status >= 400:
+            detail = resp.read(4000).decode("utf-8", "replace")
+            self._drop_connection()
+            raise _http_error(resp.status, detail, resp)
+        try:
+            raw = resp.read()
+        except (OSError, ValueError) as exc:
+            self._drop_connection()
+            raise BackendError("读取板端转写响应失败：%s" % exc) from exc
+        text = raw.decode("utf-8", "replace")
+        if (response_format or "json") == "text":
+            return {"text": text.strip(), "language": language or "auto",
+                    "duration_s": None}
+        try:
+            payload = json.loads(text or "{}")
+        except json.JSONDecodeError as exc:
+            self._drop_connection()
+            raise BackendError("板端转写响应不是合法 JSON：%s" % exc) from exc
+        if not isinstance(payload, dict):
+            raise BackendError("板端转写响应形状非法：%r" % (payload,))
+        return {"text": str(payload.get("text") or ""),
+                "language": payload.get("language") or language or "auto",
+                "duration_s": payload.get("duration_s")}
+
 
 class LocalBackend:
     """板端进程内后端（backend=local）。
@@ -436,3 +517,4 @@ class LocalBackend:
 
     chat = _unavailable
     status = _unavailable
+    transcribe = _unavailable

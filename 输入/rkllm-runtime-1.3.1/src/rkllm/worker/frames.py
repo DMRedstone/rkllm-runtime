@@ -9,6 +9,15 @@
 帧格式：4 字节大端长度前缀 + UTF-8 JSON。op 一览：
   客户端 → worker: run / abort / ping / shutdown
   worker → 客户端: ready / token / end / error / state / heartbeat
+
+多模态（待办事项 §3.2.3/A5）：**图片 embedding 不穿帧**。embedding 体积
+约 `n_tokens*embed_size*4`（Qwen3.5-4B 实测 196×2560×4 ≈ 1.96 MiB/张，
+多图即逼近 8 MiB 上限），而且编码必须发生在持有 NPU 的 worker 内（HTTP
+进程不加载模型）。因此 `run` 帧只携带**图片路径列表**（data URI 由 HTTP
+层先落成临时文件），worker 在推理线程内调 `worker/vision.py` 编码。
+`normalize_images()` 对路径列表做上限/长度/类型校验，`ensure_frame_fits()`
+保证序列化后的帧仍在上限内——这样就不必新增二进制帧类型，协议保持 v2
+向后兼容。
 """
 
 from __future__ import annotations
@@ -20,9 +29,16 @@ from typing import Any
 __all__ = ["FrameError", "read_frame", "write_frame", "MAX_FRAME_BYTES",
            "PROTOCOL_VERSION", "OP_RUN", "OP_ABORT", "OP_PING", "OP_SHUTDOWN",
            "OP_TOKEN", "OP_END", "OP_ERROR", "OP_READY", "OP_STATE",
-           "OP_HEARTBEAT"]
+           "OP_HEARTBEAT", "MAX_IMAGE_PATHS", "MAX_IMAGE_PATH_BYTES",
+           "ensure_frame_fits", "normalize_images", "frame_bytes"]
 
 MAX_FRAME_BYTES = 8 * 1024 * 1024   # 与 MCP 消息上限同源
+
+# 多图输入的硬上限：一期实现按「每张图单独编码 + 顺序拼接」工作，图片越多
+# embedding 越大、RKLLM context 消耗越大；4 张足够常见用例，超限显式拒绝
+# 而不是让 worker OOM。
+MAX_IMAGE_PATHS = 4
+MAX_IMAGE_PATH_BYTES = 4096
 
 # ---- 帧协议版本与 op 常量（A-8）-------------------------------------------
 # 原先 "run"/"token"/"end"/"error"/"ready" 等字面量散落在 worker 与 server
@@ -69,8 +85,49 @@ def read_frame(rfile) -> dict[str, Any]:
     return frame
 
 
+def frame_bytes(frame: dict[str, Any]) -> bytes:
+    """把帧对象序列化成 JSON 字节串（供尺寸校验与测试复用）。"""
+    return json.dumps(frame, ensure_ascii=False).encode("utf-8")
+
+
+def ensure_frame_fits(frame: dict[str, Any]) -> int:
+    """帧序列化后必须 <= MAX_FRAME_BYTES，返回字节数；超限抛 FrameError。"""
+    size = len(frame_bytes(frame))
+    if size > MAX_FRAME_BYTES:
+        raise FrameError(
+            "frame too large: %d bytes > limit %d（多模态 embedding 不要穿帧，"
+            "传图片路径，见模块 docstring）" % (size, MAX_FRAME_BYTES))
+    return size
+
+
+def normalize_images(images) -> list[str]:
+    """校验 run 帧里的图片路径列表（A5：传路径而不是 embedding）。
+
+    - None/[] → []（纯文本请求）；
+    - 必须是 str 列表，最多 MAX_IMAGE_PATHS 张；
+    - 每项非空、长度 <= MAX_IMAGE_PATH_BYTES（防超长字符串撑爆帧）。
+    失败抛 FrameError：worker 侧把它当"请求级错误"回 error 帧，不重启进程。
+    """
+    if not images:
+        return []
+    if not isinstance(images, (list, tuple)):
+        raise FrameError("images must be a list of paths")
+    if len(images) > MAX_IMAGE_PATHS:
+        raise FrameError("too many images: %d > %d"
+                         % (len(images), MAX_IMAGE_PATHS))
+    result: list[str] = []
+    for index, item in enumerate(images):
+        if not isinstance(item, str) or not item:
+            raise FrameError("images[%d] must be a non-empty string path" % index)
+        if len(item.encode("utf-8")) > MAX_IMAGE_PATH_BYTES:
+            raise FrameError("images[%d] path too long (> %d bytes)"
+                             % (index, MAX_IMAGE_PATH_BYTES))
+        result.append(item)
+    return result
+
+
 def write_frame(wfile, frame: dict[str, Any]) -> None:
-    body = json.dumps(frame, ensure_ascii=False).encode("utf-8")
+    body = frame_bytes(frame)
     if len(body) > MAX_FRAME_BYTES:
         raise FrameError("frame too large: %d" % len(body))
     wfile.write(struct.pack(">I", len(body)))

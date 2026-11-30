@@ -30,6 +30,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .. import VERSION
+from . import asr as asr_mod
 from .auth import (EXEMPT_PATHS, auth_status, make_auth_middleware,
                    resolve_api_key)
 from .errors import install_handlers as install_error_handlers
@@ -43,7 +44,7 @@ log = logging.getLogger("rkllm.server")
 
 
 def create_app(cfg=None, *, supervisor=None) -> FastAPI:
-    from .routes import ops, openai, responses, unsupported
+    from .routes import audio, ops, openai, responses, unsupported
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -55,9 +56,28 @@ def create_app(cfg=None, *, supervisor=None) -> FastAPI:
         sampler = ResourceSampler()
         sampler.start()
         _app.state.res_sampler = sampler
+        # 语音 ASR 子进程（sherpa-onnx，CPU）：与推理 worker 并列、独立生命周期。
+        # 启动失败不拖垮 HTTP（LLM 服务仍可用），但必须**响亮**：写 error 日志 +
+        # /v1/audio/transcriptions 回 503 带修复命令，不静默降级成空转写。
+        asr_manager = getattr(_app.state, "asr", None)
+        if asr_manager is not None:
+            try:
+                asr_manager.preflight()
+                asr_manager.start()
+                log.info("ASR 子进程就绪（model_dir=%s, language=%s, vad=%s）",
+                         asr_manager.model_dir, asr_manager.language,
+                         asr_manager.vad)
+            except Exception as exc:      # noqa: BLE001 - 可选能力不阻断主服务
+                _app.state.asr_error = str(exc)
+                log.error("ASR 子进程未就绪（语音端点将返回 503）：%s", exc)
         try:
             yield
         finally:
+            if asr_manager is not None:
+                try:
+                    asr_manager.stop()
+                except Exception as exc:  # noqa: BLE001 - 退出路径不阻塞
+                    log.warning("ASR 子进程停止失败：%r", exc)
             sampler.stop()
             watchdog_stopping()
 
@@ -69,6 +89,18 @@ def create_app(cfg=None, *, supervisor=None) -> FastAPI:
     # 解析后的鉴权状态（P1-S1）：启动横幅、响应头、/health 共用同一份事实，
     # 不再用"配置了 key 文件"冒充"已鉴权"。
     app.state.auth = None
+    # 语音 ASR：asr.enabled=false → 不创建管理器，audio 端点 501（caps 同源）；
+    # 启用时管理器在 lifespan 里 preflight + start，失败只影响语音端点。
+    app.state.asr = None
+    app.state.asr_error = None
+    if cfg is not None:
+        asr_cfg = getattr(cfg, "asr", None)
+        if asr_cfg is not None and bool(getattr(asr_cfg, "enabled", False)):
+            try:
+                app.state.asr = asr_mod.build_manager(asr_cfg)
+            except (AttributeError, TypeError, ValueError) as exc:
+                app.state.asr_error = "ASR 配置无效：%s" % exc
+                log.error("ASR 配置无效，语音端点将不可用：%s", exc)
 
     if cfg is not None and svc is not None:
         # -- 鉴权（最内层）--------------------------------------------------
@@ -200,6 +232,9 @@ def create_app(cfg=None, *, supervisor=None) -> FastAPI:
                            include_in_schema=in_schema)
         app.include_router(responses.router, prefix=prefix,
                            include_in_schema=in_schema)      # Responses 翻译层
+        # 语音转写（多模态 §3.3）：真实实现，asr.enabled=false 时端点内部 501
+        app.include_router(audio.router, prefix=prefix,
+                           include_in_schema=in_schema)
         # 未实现的 OpenAI/Anthropic 端点：显式 501，不落框架 404（G5）
         app.include_router(unsupported.router, prefix=prefix,
                            include_in_schema=in_schema)
@@ -229,6 +264,8 @@ def create_app(cfg=None, *, supervisor=None) -> FastAPI:
                 "responses": ["/v1/responses", "/responses"],
                 "capabilities": ["/v1/capabilities", "/capabilities"],
                 "reset": ["/v1/reset", "/reset"],
+                "audio_transcriptions": ["/v1/audio/transcriptions",
+                                         "/audio/transcriptions"],
             },
         }
 

@@ -44,6 +44,11 @@ target_timeout_s = 120
 default_max_tokens = 512
 
 # ---- 工具行为 ------------------------------------------------------------
+# 启用的工具白名单（短名，不含 local_llm_ 前缀）；不写/空 = 全部 7 个：
+#   ask / chat / extract / batch / transcribe / status / job
+# status/job 是控制工具，恒可用。transcribe 需要板端 asr.enabled=true 且
+# 装好 sherpa-onnx + SenseVoice 模型（否则该工具返回 isError/unsupported）。
+#tools = ["ask", "chat", "transcribe"]
 default_temperature = 0.3
 max_result_chars = 20000
 batch_max_segments = 20

@@ -54,8 +54,8 @@ _CFG_ENUMS: dict[str, tuple[str, ...]] = {
     "backend": ("auto", "http", "local"),
     "transport": ("stdio", "http"),
 }
-# 连接器实际实现的 6 个工具短名（mcp.tools 只认这些）
-_TOOL_SHORT = ("ask", "chat", "extract", "batch", "status", "job")
+# 连接器实际实现的 7 个工具短名（mcp.tools 只认这些）
+_TOOL_SHORT = ("ask", "chat", "extract", "batch", "transcribe", "status", "job")
 
 
 def default_config_path() -> str:

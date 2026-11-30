@@ -334,6 +334,19 @@ class StdioServer:
         if short == "status":
             return handler(arguments)
 
+        # 语音转写（local_llm_transcribe）：板端 CPU 子进程执行、不占 NPU，
+        # 耗时与音频时长线性（通常 <10 s），不适用为 NPU 生成设计的 job 判定/
+        # 推理闸门。恒同步；失败按 BackendError.kind 归一为有语义 isError。
+        if short == "transcribe":
+            try:
+                return handler(
+                    arguments, should_cancel=None,
+                    timeout_s=float(self.cfg.get("target_timeout_s", 120)))
+            except BackendError as exc:
+                if getattr(exc, "kind", "") in SEMANTIC_KINDS:
+                    return self._backend_error_result(exc)
+                raise
+
         # job 化判定：估算耗时超过阈值（task_mode=never 强制同步 / always 强制 job）
         estimator = self._job_estimate
         estimate = (estimator(arguments) if estimator
@@ -409,6 +422,10 @@ class StdioServer:
         elif kind == "not_found":
             text = "板端端点不存在：请检查 target_endpoint 是否指向板端 /v1。%s" \
                    % str(exc)[:240]
+        elif kind == "unsupported":
+            text = ("板端未启用该能力（capability=unsupported）："
+                    "语音转写需要在板端设置 asr.enabled=true、安装 sherpa-onnx "
+                    "并放置 SenseVoice 模型；%s" % str(exc)[:240])
         elif kind == "stream":
             text = "板端推理流中断：%s" % str(exc)[:300]
         else:                                   # upstream / http
@@ -908,7 +925,10 @@ class StdioServer:
             return None
 
     def _tool_route(self, line: str) -> tuple[str | None, str | None]:
-        """tools/call 分流：status/job → control，其余推理工具 → work。
+        """tools/call 分流：status/job/transcribe → control，其余推理工具 → work。
+
+        transcribe 在板端 CPU 子进程跑、不占 NPU，放控制池避免被在飞的长
+        ask 挡住（控制池 2 线程：status 恒秒回，transcribe 不被推理排队）。
 
         返回 (route, request_id)：request_id 用于入池前预注册 CancelFlag。
         """
@@ -923,7 +943,7 @@ class StdioServer:
         name = str(params.get("name", "")) if isinstance(params, dict) else ""
         prefix = self.cfg.get("tool_prefix", "")
         short = name[len(prefix):] if prefix and name.startswith(prefix) else name
-        route = "control" if short in ("status", "job") else "work"
+        route = "control" if short in ("status", "job", "transcribe") else "work"
         return route, msg.get("id")
 
     def _handle_and_send(self, line: str, _flag: CancelFlag | None = None,

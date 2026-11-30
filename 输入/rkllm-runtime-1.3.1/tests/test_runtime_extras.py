@@ -175,7 +175,7 @@ def test_stdio_handles_initialize_and_list():
     ])
     by_id = {m.get("id"): m for m in out}
     assert by_id[1]["result"]["serverInfo"]["name"] == "rkllm-mcp"
-    assert len(by_id[2]["result"]["tools"]) == 6
+    assert len(by_id[2]["result"]["tools"]) == 7
     assert by_id[3]["error"]["code"] == -32601
 
 

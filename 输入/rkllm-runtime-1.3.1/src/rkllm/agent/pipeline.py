@@ -15,7 +15,7 @@ import json
 import logging
 from typing import Iterator
 
-from .conversation import build_prompt
+from .conversation import build_prompt_with_images
 from .gateway import InferenceGateway
 from .reasoning import ReasoningSplitter
 from .tokens import count_tokens
@@ -72,13 +72,16 @@ class Pipeline:
             detect_parser(svc.model_name, svc.tool_parser),
             max_calls=svc.max_tool_calls) if (chat and tools) else None
         tools_prefix = build_tools_prefix(tools) if (chat and tools) else None
+        # 多模态（A5）：conversation 返回 (prompt, images)；images 为本地图片
+        # 路径列表（HTTP 层已把 data URI 落成临时文件）。纯文本路径完全不变。
         if chat:
-            prompt = build_prompt(
+            prompt, self._images = build_prompt_with_images(
                 body.get("messages") or [],
                 system=body.get("_system_override") or svc.system_prompt or "",
                 tools_json=tools_prefix)
         else:
             prompt = str(body.get("prompt", ""))
+            self._images = []
         rf = body.get("response_format") or {}
         if isinstance(rf, dict) and rf.get("type") == "json_object":
             # 提示语可配（openai.json_hint，兼容 15 版 conffile 的
@@ -117,6 +120,11 @@ class Pipeline:
         - 剩余预算 = context - prompt_est - margin，< MIN_NEW_TOKENS 则 400；
         - 否则把 max_tokens 裁到剩余预算（max_tokens 未给时按默认生成长度，
           再按预算裁剪）。裁剪结果经 `max_tokens_clamped` 暴露给路由。
+
+        多模态：本函数只按**文本**估算。image token 数（每张 n_image_tokens）
+        由模型决定、只有 worker 加载 .rknn 后才知道，因此配额判断放到
+        `worker/engine.py::_encode_images`（拿到真实 n_tokens 后按
+        `文本估算 + 图片 token + margin` 复核并给出明确错误）。
         """
         requested = self.max_tokens
         limit = int(getattr(self.svc, "max_tokens_limit", 0) or 0)
@@ -170,7 +178,10 @@ class Pipeline:
             # 多轮对话才值得写前缀缓存（单轮存了不会命中）
             cache_hint=len(self.body.get("messages") or []) >= 2,
             request_timeout_s=self.svc.queue.request_timeout_s,
-            lora=self.lora)
+            lora=self.lora,
+            # 多模态（A5）：图片路径随请求下发，worker 内用视觉编码器编码。
+            # 纯文本请求为 []，与旧行为完全一致。
+            images=self._images)
         _first = True
         for token in stream:
             if isinstance(token, dict):
@@ -352,6 +363,11 @@ class Pipeline:
     @property
     def reasoning_text(self) -> str:
         return "".join(self._reasoning)
+
+    @property
+    def images(self) -> list[str]:
+        """本请求的图片路径（多模态；纯文本为 []）。"""
+        return list(self._images)
 
     @property
     def thinking_enabled(self) -> bool:

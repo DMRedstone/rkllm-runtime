@@ -3,8 +3,9 @@
 覆盖四个协议版本 × 六类断言：
   1. initialize 形状：protocolVersion / serverInfo / capabilities；
      2026-07-28 额外要求 resultType；
-  2. tools/list：六个工具、每个有 inputSchema、带统一前缀；
-  3. tools/call：正常调用返回 content 数组；
+  2. tools/list：七个工具（含语音 local_llm_transcribe）、每个有 inputSchema、
+     带统一前缀；
+  3. tools/call：正常调用返回 content 数组（文本工具 + 语音转写工具）；
   4. 未知方法：-32601；
   5. 参数错误（params 不是对象）：-32602；
   6. 8 MiB 边界：超长帧被拒（PARSE_ERROR），进程仍存活。
@@ -34,6 +35,7 @@ P2.5 修复（2026-11-23）：
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import queue
@@ -48,7 +50,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CONNECTOR = ROOT / "本地模型连接器"        # 客户端独立源码包（非服务端 src/）
 
 VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05")
-TOOLS = ("ask", "chat", "extract", "batch", "status", "job")
+TOOLS = ("ask", "chat", "extract", "batch", "transcribe", "status", "job")
 MAX_BYTES = 8 * 1024 * 1024
 
 _results: list[tuple[str, bool, str]] = []
@@ -72,6 +74,7 @@ class _Handler(BaseHTTPRequestHandler):
     # 取消断言需要的证据：/reset 次数（连接器取消时先断流、再 POST /reset）。
     reset_calls = 0
     chat_calls = 0
+    transcribe_calls = 0
     last_chat_body: dict = {}
 
     def log_message(self, *args):        # 静音
@@ -85,9 +88,30 @@ class _Handler(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError, OSError):
             self.close_connection = True
 
+    def _json_reply(self, status: int, payload: dict) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length) or b"{}")
+        raw = self.rfile.read(length)
+        # 语音转写（local_llm_transcribe）：multipart 请求，假后端不解析音频，
+        # 只校验形状后返回固定文本（工具链路/协议形状是本脚本的被测对象）。
+        if self.path.rstrip("/").endswith("/audio/transcriptions"):
+            if not raw.startswith(b"--") or b'name="file"' not in raw:
+                self._json_reply(400, {"error": {
+                    "type": "invalid_request_error",
+                    "message": "expected multipart with file"}})
+                return
+            _Handler.transcribe_calls += 1
+            self._json_reply(200, {"text": "假转写文本", "language": "zh",
+                                   "duration_s": 0.5})
+            return
+        body = json.loads(raw or b"{}")
         if self.path.rstrip("/").endswith("/reset"):
             _Handler.reset_calls += 1
             raw = b"{}"
@@ -143,6 +167,7 @@ def start_backend(delay: float = 0.0) -> tuple[ThreadingHTTPServer, int]:
     _Handler.delay = delay
     _Handler.reset_calls = 0
     _Handler.chat_calls = 0
+    _Handler.transcribe_calls = 0
     _Handler.last_chat_body = {}
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -283,11 +308,13 @@ def check_version(version: str, port: int) -> None:
 
         names = [t.get("name") for t in listed.get("tools") or []]
         expected = ["local_llm_" + t for t in TOOLS]
-        check("%s tools/list 6 个" % version,
+        check("%s tools/list %d 个" % (version, len(TOOLS)),
               sorted(names) == sorted(expected), str(names))
         check("%s 每个工具有 inputSchema" % version,
               all(isinstance(t.get("inputSchema"), dict)
                   for t in listed.get("tools") or []))
+        check("%s 语音工具 local_llm_transcribe 已注册" % version,
+              "local_llm_transcribe" in names, str(names))
         if version == "2026-07-28":
             check("2026-07-28 tools/list ttlMs",
                   isinstance(listed.get("ttlMs"), int) and listed["ttlMs"] > 0,
@@ -305,6 +332,23 @@ def check_version(version: str, port: int) -> None:
         text = ((called or {}).get("result") or {}).get("content") or []
         check("%s tools/call 返回 content" % version,
               bool(text) and "text" in (text[0] or {}), str(called)[:120])
+
+        # 语音转写：Base64 输入路径（工具应拼 multipart 打到板端假后端）。
+        audio_b64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt ").decode()
+        trans = conn.call("tools/call",
+                          {"name": "local_llm_transcribe",
+                           "arguments": {"audio_base64": audio_b64,
+                                         "response_format": "json"},
+                           **({"_meta": meta} if version == "2026-07-28" else {})},
+                          timeout=60)
+        tresult = (trans or {}).get("result") or {}
+        ttext = json.dumps(tresult, ensure_ascii=False)
+        check("%s tools/call transcribe 返回文本" % version,
+              not tresult.get("isError") and "假转写文本" in ttext,
+              ttext[:140])
+        check("%s transcribe 请求到达板端" % version,
+              _Handler.transcribe_calls > 0,
+              "transcribe_calls=%d" % _Handler.transcribe_calls)
 
         unknown = conn.call("nope/unknown", {})
         check("%s 未知方法 -32601" % version,

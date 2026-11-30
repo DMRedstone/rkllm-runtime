@@ -1,4 +1,9 @@
-"""84 键 TOML 配置表（MCP 接入设计 §7 / 总体设计 §7.1，需求 N11/F13）。
+"""92 键 TOML 配置表（MCP 接入设计 §7 / 总体设计 §7.1，需求 N11/F13）。
+
+多模态共享契约（待办事项 §3.6）：视觉 2 键（model.vision_encoder_path /
+model.vision_device）与语音 6 键（asr.*）使键数由 84 → 92；配置层只负责
+类型/范围/枚举校验，视觉编码器探测与 sherpa_onnx 依赖失败等运行时检查在
+worker/vision.py、server/asr.py 里做（本模块保持纯 stdlib、无文件系统副作用）。
 
 设计要点：
 - 所有影响行为的参数必须进表；代码中不得出现魔法数（协议常量与安全下限除外）。
@@ -13,16 +18,18 @@
   测试 / 客户端要的是隔离输入（2026-11-20 审核的既有契约）；需要系统层时显式
   `use_dropins=True`，要完全离线装配（如 selftest）则 `system=False`。
 - 直接读 `os.environ` 的运行时开关（RKLLM_TOML / RKLLM_TOKENIZER_JSON /
-  RKLLM_RUNTIME_VERSION / RKLLM_DEBUG）不进 84 键表、也不参与上面的优先级链，
+  RKLLM_RUNTIME_VERSION / RKLLM_DEBUG）不进 92 键表、也不参与上面的优先级链，
   统一登记在 `RUNTIME_ENV_VARS`，并由 `rkllm config docs` 一并列出，避免出现
   "某个模块偷偷读环境变量"的隐性配置。
 - 启动校验：类型、范围、互斥项；错误一次性列出并拒绝启动（不再静默回退）。
   serve 路径（require_model_path=True）额外做 P1-S1 安全 fail-closed 校验：
   api_key_file 不可用拒绝启动；非回环地址 + 无 key 拒绝启动。
 - 纯 stdlib（tomllib 为 3.13 内置）：客户端连接器零第三方依赖的前提。
-- 键计数由 tests/test_config.py 守住：server 13 + model 13 + engine 10 + queue 5
-  + openai 9 + cache 5 + mcp 22 + logging 5 + metrics 2 = 84。
-  （mcp 原 24 键；A 方案移除 task_threshold_s / max_input_chars 两个孤儿键）
+- 键计数由 release_check.py（EXPECTED_KEYS）与 tests/test_mm_core.py 守住：
+  server 13 + model 15 + asr 6 + engine 10 + queue 5 + openai 9 + cache 5
+  + mcp 22 + logging 5 + metrics 2 = 92。
+  （mcp 原 24 键；A 方案移除 task_threshold_s / max_input_chars 两个孤儿键
+  → 84；多模态设计 §3.6 新增视觉 2 + 语音 6 键 → 92）
 
 环境变量映射规则：RKLLM_<SECTION>_<NAME>（大写，如 RKLLM_SERVER_PORT）。
 旧 conffile（/etc/default/rkllm-server）经 LEGACY_ENV_MAP 迁移。
@@ -80,7 +87,8 @@ def _k(section: str, name: str, type_: type, default: Any, *,
                implemented=implemented, unwired_reason=unwired_reason)
 
 
-# 84 键全量 schema。分组顺序与《MCP 接入与配置设计》§7.2 一致。
+# 92 键全量 schema。分组顺序与《MCP 接入与配置设计》§7.2 一致（asr 为
+# 多模态设计 §3.6 新增分组，紧随 model 之后）。
 SCHEMA: tuple[Key, ...] = (
     # -- server（13）--------------------------------------------------------
     _k("server", "bind_host", str, "127.0.0.1", desc="监听地址；默认只本机，对外需显式改"),
@@ -101,7 +109,7 @@ SCHEMA: tuple[Key, ...] = (
     _k("server", "tls_cert", str, "", desc="TLS 证书；与 tls_key 成对给出才启用"),
     _k("server", "tls_key", str, "", desc="TLS 私钥"),
     _k("server", "access_log", bool, True, desc="访问日志开关"),
-    # -- model（13）---------------------------------------------------------
+    # -- model（15）---------------------------------------------------------
     _k("model", "path", str, "", desc=".rkllm 模型路径；serve 必填"),
     _k("model", "search_dirs", list, (), desc="裸模型名的搜索目录"),
     _k("model", "freq_helper", str, "auto",
@@ -126,6 +134,29 @@ SCHEMA: tuple[Key, ...] = (
     _k("model", "freq_lock", bool, True,
        desc="NPU/CPU 锁频（需 root；非 root 或 sysfs 不支持时告警跳过）"),
     _k("model", "keep_history", bool, False, desc="服务端保历史；默认无状态"),
+    # 多模态（待办事项 §3.2.3/A6 / §3.6）：.rkllm 必须与同平台同批次的 .rknn
+    # 视觉编码器成对使用；路径为空即"视觉关闭"，请求里的 image_url 会被明确
+    # 拒绝（caps 标 unsupported），而不是让 worker 拿到空编码器后崩溃。
+    _k("model", "vision_encoder_path", str, "",
+       desc="视觉编码器 .rknn 路径；空=禁用图像输入（image_url 按不支持拒绝）"),
+    _k("model", "vision_device", str, "auto", choices=("auto", "1", "2", "3"),
+       desc="视觉编码器 NPU core mask；auto=运行时探测，1/2/3=绑定单核"),
+    # -- asr（6）-----------------------------------------------------------
+    # 语音转写（待办事项 §3.3）：sherpa-onnx + SenseVoice 独立子进程跑 CPU，
+    # 与 NPU 上的 LLM 真并行。enabled=true 是默认档；依赖缺失时由启动侧
+    # fail-closed（不是静默降级），显式 false 才允许 audio 端点 501。
+    _k("asr", "enabled", bool, True,
+       desc="语音转写总开关；false=audio 端点 501、caps 标 unsupported"),
+    _k("asr", "model_dir", str, "/var/lib/rkllm/asr",
+       desc="ASR 模型目录（model.int8.onnx + tokens.txt + silero_vad.onnx）"),
+    _k("asr", "language", str, "auto",
+       choices=("auto", "zh", "en", "ja", "ko", "yue"),
+       desc="语言提示；auto=自动识别（SenseVoice 支持集）"),
+    _k("asr", "num_threads", int, 4, min_v=1, max_v=8,
+       desc="ASR CPU 线程数（不占 NPU，可与 LLM 并行）"),
+    _k("asr", "max_seconds", int, 60, min_v=1, max_v=600,
+       desc="单次音频时长上限（秒）；超长请求明确 400"),
+    _k("asr", "vad", bool, True, desc="是否用 silero VAD 预切分长音频"),
     # -- engine（10）--------------------------------------------------------
     _k("engine", "mode", str, "subprocess", choices=("subprocess", "in_process"),
        desc="推理进程隔离；subprocess 崩溃不拖垮 HTTP"),
@@ -253,7 +284,7 @@ assert len(SCHEMA) == len(set(k.full for k in SCHEMA)), "配置键名重复（N1
 DEFAULT_TOML_PATH = "/etc/rkllm/rkllm.toml"
 DEFAULT_DROPIN_DIR = "/etc/default/rkllm-server.d"
 
-# 直接读 os.environ 的运行时开关：它们**不是** 84 键配置的一部分（不参与优先级
+# 直接读 os.environ 的运行时开关：它们**不是** 92 键配置的一部分（不参与优先级
 # 链，`config show` 的 values 里也没有），但确实影响行为，所以必须显式登记，
 # 不能散落在各模块的 `os.environ.get()` 里。登记项的实现读取点由
 # tests/test_p2_config.py 逐条交叉核对，`config docs` 会打印这张表。
@@ -624,7 +655,7 @@ def load_config(*, file: str | None = None, cli: dict[str, Any] | None = None,
                 continue          # 非表 section 已在下面报错误
             for name in payload:
                 if (section, name) not in known:
-                    log.warning("配置文件未知键被忽略：%s.%s（不在 84 键表内）",
+                    log.warning("配置文件未知键被忽略：%s.%s（不在 92 键表内）",
                                 section, name)
 
     bad_sections: set[str] = set()
@@ -633,7 +664,7 @@ def load_config(*, file: str | None = None, cli: dict[str, Any] | None = None,
         section_data = file_data.get(key.section, {})
         # 2026-11-20 审计：section 被写成标量/数组（`server = 1`）时，
         # `key.name in raw` 抛 TypeError（int 不可迭代）或按子串误判。
-        # 每段只报一次，避免 84 个键重复同一条错误。
+        # 每段只报一次，避免 92 个键重复同一条错误。
         if not isinstance(section_data, dict):
             if key.section not in bad_sections:
                 bad_sections.add(key.section)
@@ -737,9 +768,9 @@ def config_docs() -> str:
         mark = "" if key.implemented else "（未接线）"
         lines.append(f"| `{key.full}` | `{key.default!r}` | {rng} "
                      f"| {key.desc}{mark} |")
-    # 运行时环境变量不在 84 键表里（不参与优先级链），但同样影响行为；
+    # 运行时环境变量不在 92 键表里（不参与优先级链），但同样影响行为；
     # 与上表一起输出，避免"只有读源码才知道还有这些开关"。
-    lines += ["", "### 运行时环境变量（不经配置表 / not in the 84-key table）",
+    lines += ["", "### 运行时环境变量（不经配置表 / not in the 92-key table）",
               "", "| 变量 | 说明 |", "|---|---|"]
     for name, desc in RUNTIME_ENV_VARS.items():
         lines.append(f"| `{name}` | {desc} |")
@@ -749,7 +780,7 @@ def config_docs() -> str:
 def config_init(target: str = "board") -> str:
     """生成 TOML 模板（设计 §7.2 `rkllm config init --board|--client`）。
 
-    只输出注释 + 少量必填项，保持与 `config docs` 的 84 键同源但不重复抄写
+    只输出注释 + 少量必填项，保持与 `config docs` 的 92 键同源但不重复抄写
     全部默认值——默认值本来就不需要写进文件（优先级链已保证）。
     """
     if target == "client":
@@ -771,7 +802,7 @@ max_result_chars = 20000
 """
     return """# /etc/rkllm/rkllm.toml - 板端 FastAPI 栈配置（`rkllm serve`）
 # 优先级：内置默认 < 本文件 < RKLLM_* 环境变量 < 命令行
-# 全部 84 键与默认值：  rkllm config docs
+# 全部 92 键与默认值：  rkllm config docs
 # 生效值与来源：        rkllm config show
 # 只填需要改的项即可。
 
@@ -791,6 +822,19 @@ path = "/var/lib/rkllm/models/your-model.rkllm"
 #min_context = 1024
 #max_tokens = 0            # 0 = 按档位（4b 512 / 7b 384；更大需手动配置）
 #max_tokens_limit = 0      # 请求 max_tokens 上限；0=仅受 context 预算约束
+# 视觉多模态：.rkllm 与同平台同批次的 .rknn 视觉编码器成对使用；
+# 留空 = 禁用图像输入（image_url 请求会被明确拒绝，不会静默丢图）。
+#vision_encoder_path = "/var/lib/rkllm/vision/your-model_vision.rknn"
+#vision_device = "auto"    # auto / "1" / "2" / "3"（NPU core mask）
+
+[asr]
+# 语音转写（sherpa-onnx + SenseVoice，CPU，不占 NPU）。
+#enabled = true             # false = audio 端点 501、caps 标 unsupported
+#model_dir = "/var/lib/rkllm/asr"
+#language = "auto"          # auto/zh/en/ja/ko/yue
+#num_threads = 4
+#max_seconds = 60           # 单次音频上限（秒）
+#vad = true                 # silero VAD 预切分长音频
 
 [engine]
 #mode = "subprocess"        # in_process 为排障/回滚开关（崩溃不隔离）

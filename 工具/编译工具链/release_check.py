@@ -32,7 +32,10 @@ SRC = PACKAGING / "src"
 CHANGELOG = PACKAGING / "changelog.Debian.in"
 # 2026-11-18：新增 model.lora_paths → 86 键；2026-11-19：A 方案移除
 # mcp.task_threshold_s / mcp.max_input_chars 两个孤儿键 → 84 键（.d 45 键 + 启动最小集）
-EXPECTED_KEYS = 84
+# 2026-11-30：多模态设计 §3.6 新增视觉 2 键（model.vision_encoder_path /
+# model.vision_device）+ 语音 6 键（asr.enabled/model_dir/language/
+# num_threads/max_seconds/vad）→ 92 键。
+EXPECTED_KEYS = 92
 EXPECTED_PACKAGE = "rkllm-runtime"
 # 每一个模板条目都以这行结尾；构建时 @MAINTAINER@/@DATE@ 由 make_deb 替换。
 PLACEHOLDER_TRAILER = " -- @MAINTAINER@  @DATE@"

@@ -116,7 +116,10 @@ def _build_supervisor(cfg, *, use_fake: bool):
                 context_len=cfg.model.context, max_new_tokens=max_tokens,
                 keep_history=cfg.model.keep_history, threads=cfg.model.threads,
                 prompt_cache=cache,
-                lora_paths=list(getattr(cfg.model, "lora_paths", ()) or ()))
+                lora_paths=list(getattr(cfg.model, "lora_paths", ()) or ()),
+                # 多模态（A5）：视觉编码器路径/设备来自配置，空=禁用
+                vision_encoder_path=getattr(cfg.model, "vision_encoder_path", "") or "",
+                vision_device=getattr(cfg.model, "vision_device", "auto") or "auto")
         supervisor = LocalSupervisor(engine,
                                      load_timeout_s=cfg.engine.load_timeout_s)
         _start_supervisor(supervisor)
@@ -144,6 +147,14 @@ def _build_supervisor(cfg, *, use_fake: bool):
         # LoRA：adapter 在 worker 里 init 之后加载（handle 级）
         for lora in getattr(cfg.model, "lora_paths", ()) or ():
             worker_args += ["--lora-path", lora]
+        # 多模态（A5）：视觉编码器路径/设备透传到 worker。未配置时不下发，
+        # worker 用 argparse 默认空值（= 禁用图像输入，纯文本零开销）。
+        vision_path = getattr(cfg.model, "vision_encoder_path", "") or ""
+        if vision_path:
+            worker_args += ["--vision-model", vision_path,
+                            "--vision-device",
+                            str(getattr(cfg.model, "vision_device", "auto")
+                                or "auto")]
     worker_args += ["--heartbeat-interval",
                     str(cfg.engine.heartbeat_interval_s),
                     # P2.2：prefill 宽限期由 server 显式下发（env 覆盖或按
@@ -172,7 +183,10 @@ def _make_engine(args):
         keep_history=not args.no_history,
         threads=args.threads,
         system_prompt=getattr(args, "system", None),
-        lib_path=getattr(args, "lib", None))
+        lib_path=getattr(args, "lib", None),
+        # 多模态：CLI run/chat 也支持 --vision-model/--vision-device（可选）
+        vision_encoder_path=getattr(args, "vision_model", "") or "",
+        vision_device=getattr(args, "vision_device", "auto") or "auto")
 def _search_dirs(extra) -> list[str]:
     dirs: list[str] = []
     for item in list(extra or []) + (os.environ.get("RKLLM_MODEL_DIR") or "").split(":"):

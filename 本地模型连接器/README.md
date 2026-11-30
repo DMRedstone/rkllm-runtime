@@ -11,7 +11,7 @@ FastAPI 服务，两者互不混放。
 ├── rkllm/                 # 拷到客户端 PYTHONPATH 的包
 │   ├── __init__.py
 │   ├── agent/json_schema.py
-│   └── mcp/               # JSON-RPC、stdio、6 工具、job、backend
+│   └── mcp/               # JSON-RPC、stdio、7 工具、job、backend
 ├── mcp.toml.example       # 客户端配置样例
 └── README.md
 ```
@@ -55,9 +55,9 @@ FastAPI 服务，两者互不混放。
 
 ## 工具
 
-`local_llm_ask` / `chat` / `extract` / `batch` / `status` / `job`；估算超过
-转 job 阈值（= `client_timeout_s` − 15 s，默认 60−15=45 s）自动转 job，用
-`local_llm_job` 轮询或取消。模型能力从板端 `/health` 读取，不在连接器配置：
+`local_llm_ask` / `chat` / `extract` / `batch` / `transcribe` / `status` / `job`；
+推理工具估算超过转 job 阈值（= `client_timeout_s` − 15 s，默认 60−15=45 s）自动
+转 job，用 `local_llm_job` 轮询或取消。模型能力从板端 `/health` 读取，不在连接器配置：
 
 - `perf.decode_tok_s`：解码速率（job 判定/超时/同步生成上限）；
 - `perf.ttft_s`：首 token 延迟，作为 prefill 估算的实测值（冷启动才回落
@@ -68,6 +68,23 @@ FastAPI 服务，两者互不混放。
 协议支持四版（2026-07-28 无状态 + 三个 initialize 旧版）；`protocol_versions`
 收缩时，回退版本一定落在该列表内，2026 收到 `initialize` 返回 -32601（显性化
 版本误用），旧版握手则返回实际支持的版本。
+
+## 语音转写（`local_llm_transcribe`）
+
+板端 `POST /v1/audio/transcriptions`（sherpa-onnx + SenseVoice，CPU 子进程，
+不占 NPU）的 MCP 封装。输入二选一：
+
+```
+{"audio_path": "/home/me/recording.wav"}       # 连接器所在主机的文件
+{"audio_base64": "<音频字节 Base64>"}            # 无法传路径时
+```
+
+可选 `language`（auto/zh/en/ja/ko/yue）与 `response_format`（json/text）。
+一期只承诺 wav（其他格式需板端 ffmpeg）；单条上限由板端 `asr.max_seconds`
+决定（默认 60 秒，超出返回明确 400/`isError`），工具层还会在 7 MiB 处提前拒绝
+（板端请求体默认上限 8 MiB）。转写在 CPU 上跑，通常 <10 秒，恒同步执行，不进
+job 队列/推理闸门；`asr.enabled=false` 时板端回 501，工具返回 `isError`
+（`_meta.kind=unsupported`）并提示如何启用。
 
 ## 错误语义
 
@@ -80,6 +97,7 @@ FastAPI 服务，两者互不混放。
 | 板端 400/422（参数/上下文预算） | `bad_request` | `httpStatus` |
 | 板端 401/403（key 错） | `auth` | `httpStatus` |
 | 板端 404 | `not_found` | `httpStatus` |
+| 板端 501（能力未启用，如 ASR 关闭） | `unsupported` | `httpStatus` |
 | SSE 流中错误帧 | `stream` | `code`（板端错误码） |
 | 板端 5xx/其他 HTTP | `upstream`/`http` | `httpStatus` |
 
@@ -90,14 +108,14 @@ job 路径把同一份 `kind/httpStatus/retryAfter` 带到失败终帧的 `_meta
 
 ## 定位（2026-10-27）
 
-本连接器是**保留 6 个工具的模型调用网关**，不是“完整子智能体”：不承诺任务分解、
+本连接器是**保留 7 个工具的模型调用网关**，不是“完整子智能体”：不承诺任务分解、
 多步规划、自主工具循环或单实例多模型路由。单进程只绑定一个 endpoint；需要同时
 接 4B/27B 时，注册两个 connector 实例/两个 MCP server，用不同 `tool_prefix` 区分。
 
 ## 2026-11-23 P2.5 修复
 
 - 配置 `inf`/`1e400`/越界/未知枚举不再让启动崩溃：统一回退默认并在 stderr 告警；
-  endpoint 必须是 http(s) URL，`tools` 只认 6 个实现名。
+  endpoint 必须是 http(s) URL，`tools` 只认 7 个实现名。
 - 板端 400/401/流中错误归一为有语义的 `_meta`（见上表），保留 `retryAfter`。
 - 请求按需带 `stream_options.include_usage`，工具 `_meta.usage` 可用（精确
   `prompt_tokens/completion_tokens` 来自板端 usage 帧）。
@@ -105,7 +123,7 @@ job 路径把同一份 `kind/httpStatus/retryAfter` 带到失败终帧的 `_meta
 - prefill 用板端 `ttft_s`；token 预算用板端 `tokens.bytes_per_token`；会话淘汰是
   真 LRU；畸形 JSON Schema 返回 -32602。
 - `mcp_conformance.py` 修好 `recv` 超时、`--verbose` 与取消断言（现在同时校验
-  MCP 取消结果语义与板端 `/reset` 证据），保持 **45/45**。
+  MCP 取消结果语义与板端 `/reset` 证据），保持 **57/57**（新增语音工具断言）。
 
 ## 测试
 
@@ -114,7 +132,7 @@ MCP 用例（`tests/test_mcp_*.py`，P2.5 起含真实 stdio/JSON-RPC/临时 TOM
 测试 `tests/test_p2_mcp.py`）；协议一致性脚本：
 
 ```bash
-python 工具/脚本/mcp_conformance.py           # 45/45
+python 工具/脚本/mcp_conformance.py           # 57/57
 python 工具/脚本/mcp_conformance.py --verbose # 逐条 PASS/FAIL + 细节
 ```
 
