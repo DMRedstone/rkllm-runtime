@@ -140,7 +140,7 @@ def test_immediate_slot_records_zero_queue_wait():
                           endpoint="chat.completions")) == ["x"]
     waited_sum, waited_count = _hist_totals(queue.queue_wait_hist)
     assert waited_count == 1
-    assert waited_sum == pytest.approx(0.0)       # 立即拿槽 = 等待 0
+    assert 0.0 <= waited_sum < 0.05               # 立即拿槽 ≈ 等待 0（Linux 调度有微秒级抖动）
     infer_sum, infer_count = _hist_totals(queue.infer_hist)
     assert infer_count == 1 and infer_sum >= 0.0
     assert queue.metrics["tokens_total"] == 1
@@ -384,7 +384,9 @@ def _write_runtime_cache(pc: PromptCache, data: bytes = b"kv") -> None:
 @pytest.mark.skipif(os.name != "posix", reason="Windows 无 POSIX 权限位语义")
 def test_prompt_cache_meta_and_stats_are_0600(tmp_path):
     pc = PromptCache(str(tmp_path / "cache"))
-    pc.commit("这是用户的 prompt 明文")
+    # 真实路径是先 prepare（写 stats）→ runtime 写 KV → commit（写 meta）。
+    # 旧测试直接 commit，导致 stats.json 从未创建；Linux CI 因此失败。
+    assert pc.prepare("这是用户的 prompt 明文") == (pc.cache_path, 1)
     _write_runtime_cache(pc)
     pc.commit("这是用户的 prompt 明文")          # 提交后收紧 runtime 写出的 KV 文件
     for path in (pc.meta_path, pc.stats_path, pc.cache_path):

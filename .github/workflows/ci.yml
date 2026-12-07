@@ -71,6 +71,15 @@ jobs:
       - name: caps 文档一致性（render_caps_doc --check）
         run: python 工具/编译工具链/render_caps_doc.py --check 文档/对话接口用法.md
 
+      # make_deb 会拒绝缺少视觉编码器 libimgenc.so 的构建。CI checkout 不带
+      # 二进制产物，因此这里用 aarch64 交叉编译器现场构建（build_imgenc.sh
+      # 会从仓库内上游 tarball 解包 OpenCV 3rdparty 静态库）。
+      - name: Build libimgenc.so（aarch64 交叉编译）
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-aarch64-linux-gnu
+          sh 工具/编译工具链/build_imgenc.sh
+
       # --packer ar 是纯 Python 的 ar+tar 组装，不需要 dpkg-deb；产物落在
       # 工具/dist/（.gitignore 已覆盖）。--no-sums 避免在 CI 里生成发布校验和。
       - name: Build deb（--packer ar，无 dpkg 依赖）
@@ -80,7 +89,9 @@ jobs:
         run: python 工具/编译工具链/verify_deb.py
 
       # release_check 会复核：DEFAULT_VERSION 单源、changelog 全条目
-      # （单调/无重复/maintainer+date）、84 键、caps 文档、deb 版本一致性，
+      # （单调/无重复/maintainer+date）、92 键、caps 文档、deb 版本一致性，
       # 并在有本地 tag 时校验 tag/version 一致（CI 浅 checkout 无 tag 时 SKIP）。
       - name: release_check（含 deb）
-        run: python 工具/编译工具链/release_check.py --deb 工具/dist/rkllm-runtime_1.3.1-21_arm64.deb
+        run: |
+          DEB=$(ls 工具/dist/rkllm-runtime_*.deb | tail -n 1)
+          python 工具/编译工具链/release_check.py --deb "$DEB"
