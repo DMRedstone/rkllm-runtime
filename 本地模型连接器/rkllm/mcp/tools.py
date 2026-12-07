@@ -247,7 +247,9 @@ def tool_definitions(prefix: str = "local_llm_") -> list[dict]:
               "audio_base64（音频字节的 Base64）。一期只承诺 wav；其他格式"
               "需要板端装了 ffmpeg。\n"
               "耗时通常 < 10 秒（CPU，与音频时长近似线性）；单条上限由板端 "
-              "asr.max_seconds（默认 60 秒）决定，超长请先切分。\n"
+              "asr.max_seconds（默认 60 秒）决定。超过单次上限/大文件会自动转"
+              "后台 job（分块上传，服务端 60s 分段转写并合并时间戳），用 "
+              "local_llm_job 轮询/取消；不再有硬性文件大小上限。\n"
               "response_format=verbose_json 返回 VAD 段时间戳（start/end/text）；"
               "srt/vtt 返回字幕文本。\n"
               "不适合：实时流式识别、说话人分离、超长录音。"
@@ -299,6 +301,23 @@ def _extract_json(text: str) -> Any:
     if start >= 0 and end > start:
         candidate = candidate[start:end + 1]
     return json.loads(candidate)
+
+
+def _audio_job_reply(job: dict, *, language: str,
+                     response_format: str) -> dict:
+    """大文件自动转后台 job 的 MCP 返回；job 用 local_llm_job 轮询。"""
+    job_id = str(job.get("job_id") or "")
+    status = str(job.get("status") or "queued")
+    meta = {"job_id": job_id, "job_kind": "audio", "status": status,
+            "language": language, "response_format": response_format}
+    text = ("长音频已自动转后台任务：job_id=%s，status=%s。"
+            "用 local_llm_job 的 action=get/cancel 轮询或取消；"
+            "服务端按 60s 分段转写并合并时间戳。" % (job_id, status))
+    return {"content": [{"type": "text", "text": text}],
+            "structuredContent": {"job_id": job_id, "status": status,
+                                  "object": job.get("object",
+                                                    "audio.transcription.job")},
+            "_meta": meta}
 
 
 def build_handlers(backend, cfg: dict, jobs, *,
@@ -852,14 +871,47 @@ def build_handlers(backend, cfg: dict, jobs, *,
         encoded = params.get("audio_base64")
         if bool(path) == bool(encoded):
             _invalid("必须且只能提供 audio_path / audio_base64 之一")
-        if isinstance(path, str) and path:
+        language = str(params.get("language") or "auto").lower()
+        if language not in ASR_LANGUAGES:
+            _invalid("language 仅支持：" + ", ".join(ASR_LANGUAGES))
+        response_format = str(params.get("response_format") or "json").lower()
+        if response_format not in ("json", "text", "verbose_json", "srt", "vtt"):
+            _invalid("response_format 仅支持 json / text / verbose_json / "
+                     "srt / vtt")
+
+        # 大文件自动转后台 job（调用方不用显式选择）：分块上传，服务端 60s
+        # 分段转写；返回 aud_ job_id，用 existing job 工具轮询/取消。
+        def _upload_job(chunks):
+            job = backend.start_audio_upload()
+            job_id = str(job["job_id"])
+            pending = None
+            for block in chunks:
+                if not block:
+                    continue
+                if pending is not None:
+                    job = backend.append_audio_chunk(job_id, pending, last=False)
+                pending = block
+            if pending is None:
+                _invalid("音频内容为空")
+            return backend.append_audio_chunk(job_id, pending, last=True)
+
+        if path and isinstance(path, str):
             if not os.path.isfile(path):
                 _invalid("音频文件不存在：%s" % path)
-            try:
-                with open(path, "rb") as handle:
-                    audio = handle.read(MAX_AUDIO_BYTES + 1)
-            except OSError as exc:
-                _invalid("无法读取音频文件：%s" % exc)
+            size = os.path.getsize(path)
+            if size > MAX_AUDIO_BYTES:
+                def _file_chunks():
+                    with open(path, "rb") as handle:
+                        while True:
+                            block = handle.read(MAX_AUDIO_BYTES)
+                            if not block:
+                                break
+                            yield block
+                job = _upload_job(_file_chunks())
+                return _audio_job_reply(job, language=language,
+                                        response_format=response_format)
+            with open(path, "rb") as handle:
+                audio = handle.read()
             filename = os.path.basename(path) or "audio.wav"
         else:
             if not isinstance(encoded, str) or not encoded.strip():
@@ -869,18 +921,16 @@ def build_handlers(backend, cfg: dict, jobs, *,
             except (ValueError, TypeError) as exc:
                 _invalid("audio_base64 不是合法 Base64：%s" % exc)
             filename = "audio.wav"
+            if len(audio) > MAX_AUDIO_BYTES:
+                job = _upload_job(
+                    audio[i:i + MAX_AUDIO_BYTES]
+                    for i in range(0, len(audio), MAX_AUDIO_BYTES))
+                return _audio_job_reply(job, language=language,
+                                        response_format=response_format)
         if not audio:
             _invalid("音频内容为空")
         if len(audio) > MAX_AUDIO_BYTES:
-            _invalid("音频过大（%d 字节，上限 %d 字节 ≈ 板端 8 MiB 请求体）；"
-                     "请切分后再转写" % (len(audio), MAX_AUDIO_BYTES))
-        language = str(params.get("language") or "auto").lower()
-        if language not in ASR_LANGUAGES:
-            _invalid("language 仅支持：" + ", ".join(ASR_LANGUAGES))
-        response_format = str(params.get("response_format") or "json").lower()
-        if response_format not in ("json", "text", "verbose_json", "srt", "vtt"):
-            _invalid("response_format 仅支持 json / text / verbose_json / "
-                     "srt / vtt")
+            _invalid("音频过大（%d 字节）；请使用长音频自动任务" % len(audio))
         result = backend.transcribe(audio, filename=filename,
                                     language=language,
                                     response_format=response_format,

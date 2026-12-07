@@ -39,6 +39,7 @@ ENDPOINTS: dict[str, str] = {
     # 子进程；asr.enabled=false 时由 capabilities(cfg) 动态降为 unsupported
     # （静态表按默认 true 的目标态渲染）。
     "audio.transcriptions": "native",
+    "audio.transcriptions.jobs": "native",
     "health": "native",               # 非标准扩展
     "ready": "native",
     "metrics": "native",
@@ -118,6 +119,8 @@ LIMITS: dict[str, Any] = {
     # 请求 response_format 支持（verbose_json/srt/vtt 带 VAD 段级时间戳）
     "audio_response_formats": ["json", "text", "verbose_json", "srt", "vtt"],
     "audio_timestamp_source": "silero_vad_segments",
+    "audio_job_chunk_seconds": 60,
+    "audio_job_overlap_s": 1.0,
     # 与 asr.max_seconds 默认值同源；实际生效值由 /v1/capabilities 按配置覆盖。
     "audio_max_seconds": 60,
     # 编码器探测值：0 = 尚未探测/未启用视觉。真实值（随 .rknn 模型而变，
@@ -176,6 +179,7 @@ NOTES: dict[str, str] = {
     # 语音转写（待办事项 §3.3/B4/B6）：sherpa-onnx + SenseVoice 的 CPU 子进程；
     # wav 由标准库解成 float32/16k/mono，非 wav 走 ffmpeg（缺失明确报错）。
     # verbose_json/srt/vtt 用 silero VAD 段级时间戳；asr.enabled=false 时端点 501。
+    "audio.transcriptions.jobs": "native: long audio is automatically split into 60s chunks (1s overlap), transcribed and merged with global timestamps; accepts board-local audio_path or chunked upload; no hard total size; result polled via GET/DELETE jobs/{id}; summary is a separate capability",
     "audio.transcriptions": "native: POST multipart (file/model/language/"
                             "response_format/temperature) -> json {text}, plain "
                             "text, verbose_json or srt/vtt with VAD segment "

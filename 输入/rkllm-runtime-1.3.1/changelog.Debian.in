@@ -1,6 +1,6 @@
 rkllm-runtime (@VERSION@) unstable; urgency=medium
 
-  [ 1.3.1-22 语音转写、时间戳与 PI-1 性能基线 ]
+  [ 1.3.1-22 语音转写、时间戳、长音频自动任务与 PI-1 性能基线 ]
   * 语音：新增 sherpa-onnx + SenseVoice CPU 子进程与 POST /v1/audio/transcriptions
     （multipart；wav 标准库解码，mp3/flac 经 ffmpeg）；response_format
     json/text/verbose_json/srt/vtt，verbose_json 与字幕带 silero VAD 段级
@@ -17,6 +17,10 @@ rkllm-runtime (@VERSION@) unstable; urgency=medium
   * 视觉：代码保留；8G RK3588 受 RKNPU IOMMU ~4GiB 限制，真实视觉 E2E
     不在本版本验收范围。
 
+  * 长音频自动任务：超过单段上限/大文件自动转后台 job；60s 分段、1s
+    重叠，逐段识别并合并全局时间戳；支持板端 audio_path 与 HTTP 分块
+    上传（每块受 server.max_body_bytes，总大小不设硬上限），GET 轮询/
+    DELETE 取消；连接器大文件自动分块并代理 aud_ job；不自动摘要。
  -- @MAINTAINER@  @DATE@
 
 rkllm-runtime (1.3.1-21) unstable; urgency=medium

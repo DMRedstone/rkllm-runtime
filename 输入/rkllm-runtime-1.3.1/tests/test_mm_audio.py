@@ -367,14 +367,15 @@ def test_invalid_language_and_temperature_400():
     assert out_temp.status_code == 400
 
 
-def test_audio_too_long_400():
+def test_audio_over_single_limit_auto_jobs():
     cfg = make_cfg(RKLLM_ASR_MAX_SECONDS="1")
     manager = FakeAsrManager(max_seconds=1)
     client, _app = _client_with_manager(cfg, manager)
     with client:
         response = _post_audio(client, make_wav(2.0))
-    assert response.status_code == 400
-    assert response.json()["error"]["code"] == "audio_too_long"
+    assert response.status_code == 202
+    assert response.json()["object"] == "audio.transcription.job"
+    assert response.json()["status"] in ("queued", "running", "succeeded")
 
 
 def test_extra_multipart_fields_ignored():
@@ -543,6 +544,14 @@ class _FakeMcpBackend:
                 "segments": ([{"id": 0, "start": 0.1, "end": 0.4,
                                "text": self.text}] if self.text else [])}
 
+    def start_audio_upload(self):
+        self.calls.append({"upload": True})
+        return {"job_id": "aud_test", "status": "uploading"}
+
+    def append_audio_chunk(self, job_id, data, *, last=False):
+        self.calls.append({"chunk": len(data), "last": last})
+        return {"job_id": job_id, "status": "queued" if last else "uploading"}
+
 
 def test_mcp_tool_definition_has_transcribe_schema():
     from rkllm.mcp import tools
@@ -598,6 +607,18 @@ def test_mcp_transcribe_srt_passthrough():
     assert "00:00:00,000" in result["content"][0]["text"]
 
 
+def test_mcp_transcribe_large_file_auto_job(tmp_path):
+    backend = _FakeMcpBackend(text="long")
+    handlers = _mcp_handlers(backend)
+    audio = tmp_path / "long.wav"
+    audio.write_bytes(b"x" * (7 * 1024 * 1024 + 1))
+    result = handlers["transcribe"]({"audio_path": str(audio)})
+    assert result["_meta"]["job_kind"] == "audio"
+    assert result["_meta"]["job_id"] == "aud_test"
+    assert any(call.get("upload") for call in backend.calls)
+    assert any(call.get("last") for call in backend.calls)
+
+
 @pytest.mark.parametrize("arguments", [
     {},
     {"audio_base64": "eA==", "audio_path": "/tmp/x.wav"},
@@ -621,13 +642,13 @@ def test_mcp_transcribe_empty_text_is_error():
     assert "未识别" in result["content"][0]["text"]
 
 
-def test_mcp_transcribe_oversize_rejected():
+def test_mcp_transcribe_oversize_auto_job():
     from rkllm.mcp import tools
-    from rkllm.mcp.protocol import JsonRpcError
     handlers = _mcp_handlers(_FakeMcpBackend())
     huge = base64.b64encode(b"x" * (tools.MAX_AUDIO_BYTES + 10)).decode()
-    with pytest.raises(JsonRpcError):
-        handlers["transcribe"]({"audio_base64": huge})
+    result = handlers["transcribe"]({"audio_base64": huge})
+    assert result["_meta"]["job_kind"] == "audio"
+    assert result["_meta"]["job_id"] == "aud_test"
 
 
 def test_mcp_tools_whitelist_accepts_transcribe():

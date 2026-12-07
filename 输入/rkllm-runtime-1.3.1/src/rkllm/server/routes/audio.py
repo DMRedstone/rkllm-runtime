@@ -28,6 +28,7 @@ import array
 import io
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -40,6 +41,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from ... import caps
 from .. import asr as asr_manager
+from .. import audio_jobs
 from ..errors import http_error, invalid_request
 
 log = logging.getLogger("rkllm.server.audio")
@@ -381,6 +383,27 @@ async def audio_transcriptions(request: Request):
     log.debug("multipart: %d bytes → fields=%r", len(body),
               {name: len(raw) for name, (_, raw) in fields.items()})
     file_info = fields.get("file")
+    # 隐藏自动 job：显式给板端路径（长音频）时不走单请求，直接建任务。
+    path_field = (fields.get("audio_path") or ("", b""))[1].decode(
+        "utf-8", "replace").strip()
+    if path_field:
+        language = (fields.get("language") or ("", b""))[1].decode(
+            "utf-8", "replace").strip().lower() or "auto"
+        response_format = (fields.get("response_format") or ("", b""))[1].decode(
+            "utf-8", "replace").strip().lower() or "verbose_json"
+        if language not in LANGUAGES:
+            return invalid_request("非法 language=%r" % language,
+                                   param="language", code="invalid_language")
+        try:
+            job = _get_jobs(request).submit(
+                path_field, manager, language=language,
+                response_format=response_format)
+        except audio_jobs.AudioJobError as exc:
+            return invalid_request(str(exc), code="audio_job_error")
+        return JSONResponse(job, status_code=202,
+                            headers={"Location":
+                                     "/v1/audio/transcriptions/jobs/%s"
+                                     % job["job_id"]})
     if file_info is None:
         return invalid_request("缺少 multipart 字段 file（音频文件）",
                                param="file", code="missing_file")
@@ -447,10 +470,24 @@ async def audio_transcriptions(request: Request):
         return invalid_request(str(exc), param="file", code="invalid_audio",
                                status=415)
     if duration > max_seconds + 0.05:
-        return invalid_request(
-            "音频时长 %.1fs 超过 asr.max_seconds=%d（可配置 1~600 秒）"
-            % (duration, max_seconds),
-            param="file", code="audio_too_long")
+        # 隐藏自动 job：超过单段上限的文件不再 400，落临时文件后按 60s
+        # 分段转写；响应 202 + job_id，客户端用 jobs/{id} 轮询。
+        os.makedirs(audio_jobs.UPLOAD_DIR, exist_ok=True)
+        tmp_path = os.path.join(
+            audio_jobs.UPLOAD_DIR,
+            "aud_" + __import__("uuid").uuid4().hex + ".upload")
+        with open(tmp_path, "wb") as handle:
+            handle.write(audio_bytes)
+        try:
+            job = _get_jobs(request).submit(
+                tmp_path, manager, language=language or "auto",
+                response_format=response_format, temporary=True)
+        except audio_jobs.AudioJobError as exc:
+            return invalid_request(str(exc), code="audio_job_error")
+        return JSONResponse(job, status_code=202,
+                            headers={"Location":
+                                     "/v1/audio/transcriptions/jobs/%s"
+                                     % job["job_id"]})
     if not samples:
         return invalid_request("音频解码后没有采样", param="file",
                                code="empty_audio")
@@ -499,6 +536,128 @@ async def audio_transcriptions(request: Request):
         return PlainTextResponse(
             _render_vtt(segments), media_type="text/vtt", headers=headers)
     return JSONResponse({"text": text}, headers=headers)
+
+
+def _get_jobs(request: Request):
+    app = request.app
+    manager = getattr(app.state, "audio_jobs", None)
+    if manager is None:
+        manager = audio_jobs.AudioJobManager()
+        app.state.audio_jobs = manager
+    return manager
+
+
+def _job_asr(request: Request):
+    manager = getattr(request.app.state, "asr", None)
+    if manager is None:
+        return None
+    return manager
+
+
+@router.post("/audio/transcriptions/jobs", include_in_schema=False)
+async def create_transcription_job(request: Request):
+    """创建长音频任务（板端本地路径或 multipart 文件）。
+
+    这是“隐藏自动 job”的服务端入口：调用方只需给路径/文件，服务端自动
+    60s 分段、转写、合并时间戳；不需要预先知道音频多长。
+    """
+    asr = _job_asr(request)
+    if asr is None:
+        return _unavailable_response(
+            "ASR 未启用（asr.enabled=false）；长音频任务不可用", 30)
+    ctype = (request.headers.get("content-type") or "").lower()
+    language = "auto"
+    response_format = "verbose_json"
+    path = None
+    if "application/json" in ctype:
+        try:
+            payload = await request.json()
+        except Exception:
+            return invalid_request("请求体不是合法 JSON", code="invalid_json")
+        path = str(payload.get("audio_path") or "").strip()
+        language = str(payload.get("language") or "auto").lower()
+        response_format = str(payload.get("response_format") or "verbose_json").lower()
+    else:
+        try:
+            fields = parse_multipart(await request.body(), ctype)
+        except AudioDecodeError as exc:
+            return invalid_request(str(exc), code="invalid_multipart")
+        path = (fields.get("audio_path") or ("", b""))[1].decode(
+            "utf-8", "replace").strip()
+        language = (fields.get("language") or ("", b""))[1].decode(
+            "utf-8", "replace").strip().lower() or "auto"
+        response_format = (fields.get("response_format") or ("", b""))[1].decode(
+            "utf-8", "replace").strip().lower() or "verbose_json"
+        file_info = fields.get("file")
+        if file_info and file_info[1]:
+            # 单请求文件仍受 server.max_body_bytes；更大的文件走分块上传。
+            os.makedirs(audio_jobs.UPLOAD_DIR, exist_ok=True)
+            path = os.path.join(audio_jobs.UPLOAD_DIR,
+                                "aud_" + __import__("uuid").uuid4().hex + ".upload")
+            with open(path, "wb") as handle:
+                handle.write(file_info[1])
+    if not path:
+        return invalid_request(
+            "缺少 audio_path 或 file；长音频建议用 audio_path 或分块上传",
+            code="missing_audio")
+    if language not in LANGUAGES:
+        return invalid_request("非法 language=%r" % language,
+                               param="language", code="invalid_language")
+    try:
+        job = _get_jobs(request).submit(
+            path, asr, language=language, response_format=response_format,
+            temporary=path.endswith((".upload", ".part")))
+    except audio_jobs.AudioJobError as exc:
+        return invalid_request(str(exc), code="audio_job_error")
+    return JSONResponse(job, status_code=202,
+                        headers={"Location": "/v1/audio/transcriptions/jobs/%s"
+                                 % job["job_id"]})
+
+
+@router.post("/audio/transcriptions/jobs/upload", include_in_schema=False)
+async def create_upload_job(request: Request):
+    """创建分块上传任务；随后 POST /{job_id}/chunks 逐块上传。"""
+    asr = _job_asr(request)
+    if asr is None:
+        return _unavailable_response("ASR 未启用；长音频任务不可用", 30)
+    try:
+        job = _get_jobs(request).create_upload(asr)
+    except audio_jobs.AudioJobError as exc:
+        return invalid_request(str(exc), code="audio_job_error")
+    return JSONResponse(job, status_code=202)
+
+
+@router.post("/audio/transcriptions/jobs/{job_id}/chunks",
+             include_in_schema=False)
+async def append_upload_chunk(job_id: str, request: Request,
+                              last: int = 0):
+    """上传一块原始音频字节（每块 ≤ server.max_body_bytes）；last=1 触发任务。"""
+    manager = _get_jobs(request)
+    data = await request.body()
+    if not data:
+        return invalid_request("分块为空", code="empty_chunk")
+    try:
+        job = manager.append_chunk(job_id, data, last=bool(last))
+    except audio_jobs.AudioJobError as exc:
+        return invalid_request(str(exc), code="audio_job_error")
+    return JSONResponse(job, status_code=202)
+
+
+@router.get("/audio/transcriptions/jobs/{job_id}", include_in_schema=False)
+def get_transcription_job(job_id: str, request: Request):
+    try:
+        return _get_jobs(request).get(job_id)
+    except audio_jobs.AudioJobError as exc:
+        return invalid_request(str(exc), code="unknown_job", status=404)
+
+
+@router.delete("/audio/transcriptions/jobs/{job_id}",
+               include_in_schema=False)
+def cancel_transcription_job(job_id: str, request: Request):
+    try:
+        return _get_jobs(request).cancel(job_id)
+    except audio_jobs.AudioJobError as exc:
+        return invalid_request(str(exc), code="unknown_job", status=404)
 
 
 __all__ = ["router", "parse_multipart", "decode_wav", "decode_audio"]

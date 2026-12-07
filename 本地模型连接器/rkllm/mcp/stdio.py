@@ -703,6 +703,37 @@ class StdioServer:
     def _job_tool(self, arguments: dict) -> dict:
         job_id = str(arguments.get("job_id", ""))
         action = arguments.get("action", "get")
+        # 长音频自动任务（服务端 aud_ job）：由板端 /audio/transcriptions/jobs
+        # 直接管理，不进连接器 jobs 表。
+        if job_id.startswith("aud_"):
+            try:
+                if action == "cancel":
+                    st = self.backend.cancel_audio_job(job_id)
+                else:
+                    st = self.backend.get_audio_job(job_id)
+            except Exception as exc:        # noqa: BLE001
+                return {"content": [{"type": "text",
+                                     "text": "查询板端音频任务失败：%s" % exc}],
+                        "isError": True}
+            status = st.get("status")
+            if status == "succeeded":
+                result = st.get("result") or {}
+                return {"content": [{"type": "text",
+                                     "text": json.dumps(result,
+                                                        ensure_ascii=False)}],
+                        "structuredContent": result,
+                        "_meta": {"job_id": job_id, "job_kind": "audio",
+                                  "status": status}}
+            if status in ("failed", "cancelled"):
+                return {"content": [{"type": "text",
+                                     "text": st.get("error") or status}],
+                        "isError": True,
+                        "_meta": {"job_id": job_id, "job_kind": "audio",
+                                  "status": status}}
+            return {"content": [{"type": "text",
+                                 "text": json.dumps(st, ensure_ascii=False)}],
+                    "_meta": {"job_id": job_id, "job_kind": "audio",
+                              "status": status}}
         job = self.jobs.get(job_id)
         if job is None:
             return {"content": [{"type": "text",

@@ -445,6 +445,113 @@ class HttpBackend:
             return {"state": "unreachable", "error_kind": "os",
                     "detail": str(exc)[:200]}
 
+    def start_audio_job(self, audio_path: str, *,
+                        language: str = "auto",
+                        response_format: str = "verbose_json") -> dict:
+        """长音频自动任务：把板端本地路径交给服务端后台 60s 分段转写。"""
+        body = json.dumps({"audio_path": audio_path,
+                           "language": language,
+                           "response_format": response_format},
+                          ensure_ascii=False).encode("utf-8")
+        resp = self._request("/audio/transcriptions/jobs", body,
+                             timeout_s=self.timeout_s)
+        if resp.status >= 400:
+            detail = resp.read(4000).decode("utf-8", "replace")
+            self._drop_connection()
+            raise _http_error(resp.status, detail, resp)
+        try:
+            payload = json.loads(resp.read() or b"{}")
+        except json.JSONDecodeError as exc:
+            self._drop_connection()
+            raise BackendError("板端 job 响应不是合法 JSON：%s" % exc) from exc
+        if not isinstance(payload, dict) or not payload.get("job_id"):
+            raise BackendError("板端 job 响应形状非法：%r" % (payload,))
+        return payload
+
+    def start_audio_upload(self) -> dict:
+        """创建分块上传任务（总大小不受单请求上限约束）。"""
+        resp = self._request("/audio/transcriptions/jobs/upload", b"{}",
+                             timeout_s=self.timeout_s)
+        if resp.status >= 400:
+            detail = resp.read(4000).decode("utf-8", "replace")
+            self._drop_connection()
+            raise _http_error(resp.status, detail, resp)
+        payload = json.loads(resp.read() or b"{}")
+        if not isinstance(payload, dict) or not payload.get("job_id"):
+            raise BackendError("板端上传任务响应形状非法：%r" % (payload,))
+        return payload
+
+    def append_audio_chunk(self, job_id: str, data: bytes, *,
+                           last: bool = False) -> dict:
+        path = "/audio/transcriptions/jobs/%s/chunks?last=%d" % (
+            urllib.parse.quote(job_id), 1 if last else 0)
+        resp = self._request(path, data, timeout_s=self.timeout_s,
+                             content_type="application/octet-stream")
+        if resp.status >= 400:
+            detail = resp.read(4000).decode("utf-8", "replace")
+            self._drop_connection()
+            raise _http_error(resp.status, detail, resp)
+        payload = json.loads(resp.read() or b"{}")
+        if not isinstance(payload, dict):
+            raise BackendError("板端上传分块响应形状非法：%r" % (payload,))
+        return payload
+
+    def get_audio_job(self, job_id: str) -> dict:
+        return self._get_json("/audio/transcriptions/jobs/%s"
+                              % urllib.parse.quote(job_id))
+
+    def cancel_audio_job(self, job_id: str) -> dict:
+        path = "/audio/transcriptions/jobs/%s" % urllib.parse.quote(job_id)
+        headers = {
+            "Accept": "application/json",
+            **({"Authorization": "Bearer " + self.api_key}
+               if self.api_key else {})}
+        t = float(self.timeout_s)
+        conn = self._connection(t)
+        try:
+            if conn.sock is None:
+                conn.connect()
+            conn.sock.settimeout(t)
+            conn.request("DELETE", self._prefix + path, headers=headers)
+            resp = conn.getresponse()
+        except (http.client.HTTPException, OSError) as exc:
+            self._drop_connection()
+            raise BackendError("取消板端音频任务失败：%s" % exc) from exc
+        if resp.status >= 400:
+            detail = resp.read(4000).decode("utf-8", "replace")
+            self._drop_connection()
+            raise _http_error(resp.status, detail, resp)
+        return json.loads(resp.read() or b"{}")
+
+    def _get_json(self, path: str) -> dict:
+        headers = {
+            "Accept": "application/json",
+            **({"Authorization": "Bearer " + self.api_key}
+               if self.api_key else {})}
+        t = float(self.timeout_s)
+        conn = self._connection(t)
+        try:
+            if conn.sock is None:
+                conn.connect()
+            conn.sock.settimeout(t)
+            conn.request("GET", self._prefix + path, headers=headers)
+            resp = conn.getresponse()
+        except (http.client.HTTPException, OSError) as exc:
+            self._drop_connection()
+            raise BackendError("读取板端音频任务失败：%s" % exc) from exc
+        if resp.status >= 400:
+            detail = resp.read(4000).decode("utf-8", "replace")
+            self._drop_connection()
+            raise _http_error(resp.status, detail, resp)
+        try:
+            payload = json.loads(resp.read() or b"{}")
+        except json.JSONDecodeError as exc:
+            self._drop_connection()
+            raise BackendError("板端音频任务响应不是合法 JSON：%s" % exc) from exc
+        if not isinstance(payload, dict):
+            raise BackendError("板端音频任务响应形状非法：%r" % (payload,))
+        return payload
+
     # -- 语音转写（板端 /v1/audio/transcriptions，多模态 §3.3 B4/B5）----------
     def transcribe(self, audio: bytes, *, filename: str = "audio.wav",
                    language: str = "", response_format: str = "json",
