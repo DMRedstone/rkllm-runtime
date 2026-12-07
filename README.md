@@ -51,7 +51,7 @@ python 工具/编译工具链/verify_deb.py 工具/dist/rkllm-runtime_1.3.1-22_a
 python 工具/编译工具链/release_check.py --deb 工具/dist/rkllm-runtime_1.3.1-22_arm64.deb
 python 工具/编译工具链/render_caps_doc.py --check 文档/对话接口用法.md
 
-# 测试（与 CI 的 test 作业同款；当前基线 824 passed / 5 skipped）
+# 测试（与 CI 的 test 作业同款；当前基线 826 passed / 5 skipped）
 cd 输入/rkllm-runtime-1.3.1 && PYTHONPATH=src python3 -m pytest tests -q && cd ../..
 python 工具/编译工具链/golden_diff.py                  # 新栈 golden 基线：5/5
 python 工具/脚本/mcp_conformance.py                   # MCP 四版本协议：57/57
