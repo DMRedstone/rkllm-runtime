@@ -115,6 +115,9 @@ LIMITS: dict[str, Any] = {
     "image_formats": ["png", "jpeg", "webp", "bmp"],
     # 一期只承诺 wav（标准库 wave 解码）；其他格式要 ffmpeg，缺失时明确报错。
     "audio_formats": ["wav"],
+    # 请求 response_format 支持（verbose_json/srt/vtt 带 VAD 段级时间戳）
+    "audio_response_formats": ["json", "text", "verbose_json", "srt", "vtt"],
+    "audio_timestamp_source": "silero_vad_segments",
     # 与 asr.max_seconds 默认值同源；实际生效值由 /v1/capabilities 按配置覆盖。
     "audio_max_seconds": 60,
     # 编码器探测值：0 = 尚未探测/未启用视觉。真实值（随 .rknn 模型而变，
@@ -172,13 +175,13 @@ NOTES: dict[str, str] = {
                         "schema layer with 400 unsupported_parameter)",
     # 语音转写（待办事项 §3.3/B4/B6）：sherpa-onnx + SenseVoice 的 CPU 子进程；
     # wav 由标准库解成 float32/16k/mono，非 wav 走 ffmpeg（缺失明确报错）。
-    # srt/vtt/verbose_json 一期 501；asr.enabled=false 时端点 501 + 能力降级。
+    # verbose_json/srt/vtt 用 silero VAD 段级时间戳；asr.enabled=false 时端点 501。
     "audio.transcriptions": "native: POST multipart (file/model/language/"
-                            "response_format/temperature) -> json {text} or plain "
-                            "text; only wav in phase one (other formats need "
-                            "ffmpeg); srt/vtt/verbose_json return 501; requires "
-                            "asr.enabled=true and the SenseVoice model files in "
-                            "asr.model_dir; length limit asr.max_seconds",
+                            "response_format/temperature) -> json {text}, plain "
+                            "text, verbose_json or srt/vtt with VAD segment "
+                            "timestamps; wav native (other formats need ffmpeg); "
+                            "requires asr.enabled=true and the SenseVoice model "
+                            "files in asr.model_dir; length limit asr.max_seconds",
 }
 
 CAPS: dict[str, Any] = {

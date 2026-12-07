@@ -2,6 +2,8 @@
 
 把 Rockchip RKLLM SDK 裁打成板端「装完即用」的 Debian 安装包，并对它提供的推理服务做性能与真实场景测试。
 
+当前服务除 OpenAI 兼容文本 API 外，还提供 **语音转写**（sherpa-onnx + SenseVoice，CPU 子进程，`POST /v1/audio/transcriptions`）与 **官方性能基线判定**（`/health.perf.baseline`、`rkllm info --model`，只报告不干预定频）。
+
 ## 入口文档
 
 | 文档 | 说明 |
@@ -43,16 +45,16 @@ export RKLLM_PACKAGING_DIR=$PWD/输入/rkllm-runtime-1.3.1
 python 工具/编译工具链/make_deb.py --arch arm64        # 产物落 工具/dist/
 
 # 静态自检（88 项）
-python 工具/编译工具链/verify_deb.py 工具/dist/rkllm-runtime_1.3.1-21_arm64.deb
+python 工具/编译工具链/verify_deb.py 工具/dist/rkllm-runtime_1.3.1-22_arm64.deb
 
 # 发布门禁（与 CI 的 release-check 作业同款）
-python 工具/编译工具链/release_check.py --deb 工具/dist/rkllm-runtime_1.3.1-21_arm64.deb
+python 工具/编译工具链/release_check.py --deb 工具/dist/rkllm-runtime_1.3.1-22_arm64.deb
 python 工具/编译工具链/render_caps_doc.py --check 文档/对话接口用法.md
 
-# 测试（与 CI 的 test 作业同款；当前基线 704 passed / 3 skipped）
+# 测试（与 CI 的 test 作业同款；当前基线 824 passed / 5 skipped）
 cd 输入/rkllm-runtime-1.3.1 && PYTHONPATH=src python3 -m pytest tests -q && cd ../..
 python 工具/编译工具链/golden_diff.py                  # 新栈 golden 基线：5/5
-python 工具/脚本/mcp_conformance.py                   # MCP 四版本协议：45/45
+python 工具/脚本/mcp_conformance.py                   # MCP 四版本协议：57/57
 
 # 板端测试全流程
 cd 工具/大模型测试工具链 && python run_all.py --host <板端地址> --key <令牌>
@@ -65,8 +67,8 @@ rkllm serve qwen2.5-1.5b
 # 或 systemctl enable --now rkllm-server（配置在 /etc/default/rkllm-server 与 /etc/default/rkllm-server.d/）
 ```
 
-> 当前版本 **1.3.1-21**，未打 tag；deb 459 文件 / 14.03 MB（解包 84.4 MB），
-> `verify_deb` 88 checks / FAIL=0 / WARN=0。CI 在 Ubuntu runner 上跑上述全部门禁
+> 当前版本 **1.3.1-22**，未打 tag；deb 464 文件 / 15.80 MB（解包 91.2 MB），
+> `verify_deb` 95 checks / FAIL=0 / WARN=0。CI 在 Ubuntu runner 上跑上述全部门禁
 > （见 `.github/workflows/ci.yml`）。
 
 ## 关于上游源料

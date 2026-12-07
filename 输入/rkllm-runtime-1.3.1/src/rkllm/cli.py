@@ -178,6 +178,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     info = sub.add_parser("info", help="环境与驱动报告")
     info.add_argument("--model-dir", action="append", default=[])
+    info.add_argument("--model", default=None,
+                      help="可选：模型名/路径；按档位列出官方性能基线")
     info.add_argument("--lib", default=None)
     info.add_argument("--json", action="store_true")
     info.set_defaults(func=_cmd_info)

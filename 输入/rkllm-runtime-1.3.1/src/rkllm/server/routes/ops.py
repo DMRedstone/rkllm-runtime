@@ -15,6 +15,7 @@ from ...platform import npu_status
 from ...agent.tokens import stats as _token_stats
 from ...agent.pipeline import CONTEXT_MARGIN_TOKENS
 from ..auth import auth_status
+from ...platform.perfbaseline import judge_perf
 from ..cacheview import cache_stats as _cache_stats
 
 router = APIRouter()
@@ -120,16 +121,56 @@ def _perf_stats(svc) -> dict:
         "request_timeout_s": (int(queue.wait_timeout_s) if queue else 0),
         "busy_retry_after_s": (int(queue.busy_retry_after_s) if queue else 0),
     }
-    return {
+    perf = {
         # 0.0 是合法测量值（异步/极快响应），不能用真值判断把它误报成 cold。
-        "perf": {"decode_tok_s": (round(tok_s, 2) if tok_s is not None
-                                  else None),
-                 "ttft_s": round(ttft, 3) if ttft is not None else None,
-                 "samples": samples,
-                 "endpoints": endpoints,
-                 "source": "measured" if samples else "cold"},
-        "limits": limits,
+        "decode_tok_s": (round(tok_s, 2) if tok_s is not None else None),
+        "ttft_s": round(ttft, 3) if ttft is not None else None,
+        "samples": samples,
+        "endpoints": endpoints,
+        "source": "measured" if samples else "cold",
     }
+    # PI-1：实测 vs 官方 benchmark 基线（只报告，不干预频率/调度）。
+    # 匹配不到模型族/档位时也返回 matched=false，客户端不会误读成降频。
+    try:
+        dtype = "w8a8"
+        model_path = str(getattr(svc, "model_path", "") or "").lower()
+        if "w4a16" in model_path:
+            dtype = "w4a16"
+        perf["baseline"] = judge_perf(
+            decode_tok_s=tok_s, ttft_s=ttft,
+            model_name=getattr(svc, "model_name", None),
+            model_class=getattr(svc, "model_class", None),
+            dtype=dtype, samples=samples)
+    except Exception as exc:        # 基线与探针失败不能影响 /health
+        perf["baseline"] = {"matched": False, "verdict": "unavailable",
+                            "reason": "baseline check failed: %r" % exc}
+    return {"perf": perf, "limits": limits}
+
+
+
+def _asr_state(request: Request) -> dict:
+    """语音子进程对运维可见（/health）：不把模型名/路径里的敏感细节展开。
+
+    asr.enabled=false → {"enabled": false, "state": "disabled"}；
+    已启用但依赖/模型缺失 → state=error + last_error（含修复命令）。
+    """
+    app = request.app
+    manager = getattr(app.state, "asr", None)
+    if manager is None:
+        err = getattr(app.state, "asr_error", None)
+        if err:
+            return {"enabled": True, "state": "error", "last_error": str(err)[:800]}
+        return {"enabled": False, "state": "disabled"}
+    status = getattr(manager, "status", None)
+    if callable(status):
+        try:
+            return dict(status())
+        except Exception as exc:        # 状态读取失败不能影响 /health
+            return {"enabled": True, "state": "error",
+                    "last_error": "ASR status failed: %r" % exc}
+    return {"enabled": True,
+            "state": getattr(manager, "state", "unknown"),
+            "last_error": getattr(manager, "last_error", None)}
 
 
 @router.get("/health")
@@ -155,6 +196,9 @@ def health(request: Request):
         "model": svc.model_name,
         "model_path": svc.model_path,
         "version": svc.version,
+
+        # 语音 ASR 的运维状态（asr.enabled=false 时 disabled）
+        "asr": _asr_state(request),
         "lib_sha256": fingerprint.get("sha256"),
         "lib_size": fingerprint.get("size"),
         "stats": {

@@ -322,13 +322,13 @@ def test_tag_version_problem_detects_the_invalid_1_3_1_18_tag():
 def test_check_tags_flags_mismatched_current_release_tag(monkeypatch):
     def fake_git(arguments, root=None):
         if arguments == ["tag", "--list"]:
-            return "1.3.1-21\n"
+            return VERSION + "\n"
         return 'DEFAULT_VERSION = "1.3.1-20"\n'
 
     monkeypatch.setattr(release_check, "_git", fake_git)
     problems = release_check._check_tags(VERSION, Path("."))
     assert problems, "当前版本的 tag 指向别的版本却未报错"
-    assert "1.3.1-21" in problems[0]
+    assert VERSION in problems[0]
 
 
 def test_check_tags_reports_historical_invalid_tag_as_warning(monkeypatch, capsys):

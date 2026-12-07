@@ -1,5 +1,26 @@
 rkllm-runtime (@VERSION@) unstable; urgency=medium
 
+  [ 1.3.1-22 语音转写、时间戳与 PI-1 性能基线 ]
+  * 语音：新增 sherpa-onnx + SenseVoice CPU 子进程与 POST /v1/audio/transcriptions
+    （multipart；wav 标准库解码，mp3/flac 经 ffmpeg）；response_format
+    json/text/verbose_json/srt/vtt，verbose_json 与字幕带 silero VAD 段级
+    start/end 时间戳；/health 暴露 asr 状态。
+  * 连接器：新增 local_llm_transcribe（路径/Base64、language、
+    json/text/verbose_json/srt/vtt；verbose_json 的 segments 写入
+    _meta 与 structuredContent）；conformance 57/57。
+  * 配置：新增视觉 2 键 + 语音 6 键，键表 84→92；caps/docs/示例同步。
+  * PI-1：内置 RK3588 w8a8 官方基线，/health.perf.baseline 与
+    rkllm info --model 只读判定 normal/suspect/downclocked；样本 <3 报 warming。
+  * 打包：control 增加 python3-pip，Suggests ffmpeg；postinst 安装
+    sherpa-onnx==2.0.3，postrm remove/purge 反装；视觉库 libimgenc.so
+    打包与校验保留。
+  * 视觉：代码保留；8G RK3588 受 RKNPU IOMMU ~4GiB 限制，真实视觉 E2E
+    不在本版本验收范围。
+
+ -- @MAINTAINER@  @DATE@
+
+rkllm-runtime (1.3.1-21) unstable; urgency=medium
+
   [ 1.3.1-21 依赖替换、LoRA、观测性与双前缀挂载 ]
   * 依赖：内存探测改用 python3-psutil；/metrics 改用 python3-prometheus-client；
     JSON Schema 校验改用 python3-jsonschema；systemd 看门狗用 python3-systemd

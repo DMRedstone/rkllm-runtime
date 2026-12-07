@@ -248,6 +248,8 @@ def tool_definitions(prefix: str = "local_llm_") -> list[dict]:
               "需要板端装了 ffmpeg。\n"
               "耗时通常 < 10 秒（CPU，与音频时长近似线性）；单条上限由板端 "
               "asr.max_seconds（默认 60 秒）决定，超长请先切分。\n"
+              "response_format=verbose_json 返回 VAD 段时间戳（start/end/text）；"
+              "srt/vtt 返回字幕文本。\n"
               "不适合：实时流式识别、说话人分离、超长录音。"
               "板端 asr.enabled=false 时返回 isError（capability unsupported）。",
               {"type": "object", "properties": {
@@ -261,8 +263,11 @@ def tool_definitions(prefix: str = "local_llm_") -> list[dict]:
                                "enum": ["auto", "zh", "en", "ja", "ko", "yue"],
                                "description": "语言提示；auto=自动识别"},
                   "response_format": {"type": "string",
-                                      "enum": ["json", "text"],
-                                      "description": "json（默认）或 text"}}}),
+                                      "enum": ["json", "text", "verbose_json",
+                                               "srt", "vtt"],
+                                      "description": "json/text/verbose_json/"
+                                                     "srt/vtt；verbose_json 含段"
+                                                     "时间戳"}}}),
         _tool(p + "status",
               "查看板端模型状态与能力：模型名、档位、上下文、队列、负载。"
               "只读，秒回。",
@@ -873,8 +878,9 @@ def build_handlers(backend, cfg: dict, jobs, *,
         if language not in ASR_LANGUAGES:
             _invalid("language 仅支持：" + ", ".join(ASR_LANGUAGES))
         response_format = str(params.get("response_format") or "json").lower()
-        if response_format not in ("json", "text"):
-            _invalid("response_format 仅支持 json / text")
+        if response_format not in ("json", "text", "verbose_json", "srt", "vtt"):
+            _invalid("response_format 仅支持 json / text / verbose_json / "
+                     "srt / vtt")
         result = backend.transcribe(audio, filename=filename,
                                     language=language,
                                     response_format=response_format,
@@ -883,15 +889,23 @@ def build_handlers(backend, cfg: dict, jobs, *,
             result = {"text": str(result or "")}
         text = str(result.get("text") or "")
         meta: dict = {"language": result.get("language") or language,
-                      "bytes": len(audio)}
+                      "bytes": len(audio),
+                      "response_format": response_format}
         if result.get("duration_s") is not None:
             meta["duration_s"] = result["duration_s"]
+        segments = result.get("segments") or []
+        if segments:
+            meta["segments"] = segments
         if not text.strip():
             return {"content": [{"type": "text",
                                  "text": "板端未识别出文本（空音频/纯静音/"
                                          "语言不匹配？）"}],
                     "isError": True, "_meta": meta}
         return {"content": [{"type": "text", "text": _clip_result(text)}],
+                **({"structuredContent": {
+                    "text": text, "language": meta["language"],
+                    "segments": segments}}
+                   if response_format == "verbose_json" else {}),
                 "_meta": meta}
 
     def status(params: dict, should_cancel=None, max_tokens_cap=None,

@@ -337,7 +337,10 @@ def test_caps_static_multimodal_contract():
     assert "data uri" in image_note
     assert "http" in caps.NOTES["image_url.remote"].lower()
     audio_note = caps.NOTES["audio.transcriptions"].lower()
-    assert "wav" in audio_note and "501" in audio_note
+    assert "wav" in audio_note and "verbose_json" in audio_note
+    assert "segments" in audio_note or "timestamp" in audio_note
+    assert limits["audio_response_formats"] == [
+        "json", "text", "verbose_json", "srt", "vtt"]
     assert "asr.enabled" in audio_note
     # 端点/参数表结构不变（render_caps_doc 与旧测试依赖这四个顶层键）
     assert set(caps.CAPS) == {"endpoints", "params", "limits", "notes"}

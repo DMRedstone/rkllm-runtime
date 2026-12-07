@@ -161,52 +161,72 @@ class SenseVoiceEngine:
         result = stream.result
         return str(result.text or "").strip()
 
-    def _decode_segment(self, samples, parts: list[str]) -> None:
-        """识别单个 VAD 语音段；单段失败不影响其它段（容错）。"""
+    def _decode_segment(self, samples, index: int,
+                        start_sample: int) -> dict | None:
+        """识别单个 VAD 语音段；返回带时间戳的段，单段失败返回 None。"""
         try:
             text = self._decode(array.array("f", samples))
         except Exception as exc:            # 单段特征提取失败：跳过该段
             log.warning("ASR VAD 段识别失败（已跳过）：%r", exc)
-            return
-        if text:
-            parts.append(text)
+            return None
+        text = text.strip()
+        if not text:
+            return None
+        start_s = max(0.0, float(start_sample) / SAMPLE_RATE)
+        end_s = start_s + len(samples) / float(SAMPLE_RATE)
+        return {"id": index, "start_s": round(start_s, 3),
+                "end_s": round(end_s, 3), "text": text}
 
-    def _decode_with_vad(self, samples: array.array) -> tuple[str, int]:
-        """用 silero VAD 切出语音段后逐段识别，段间以空格连接。
+    def _decode_with_vad(self, samples: array.array) -> tuple[str, list[dict]]:
+        """用 silero VAD 切出语音段后逐段识别，返回文本+段时间戳。
 
-        为什么不把整段直接喂：SenseVoice 是离线非流式模型，长音频（60 s）
-        直接整段编码会显著变慢且易被长静音带偏；VAD 先切分是官方推荐用法。
-        无语音（全静音）时返回空串——HTTP 层按 OpenAI 语义返回空 text。
-        返回 (文本, 语音段数)，段数用于运行日志/排查"切分后无语音"。
+        `SpeechSegment.start` 是该段在输入流中的采样下标（sherpa-onnx
+        2.x 语义），据此生成 start_s/end_s；无语音时 segments=[]。
         """
         vad = self._vad
         vad.reset()
         window = 512                      # Silero v4/v5 在 16 kHz 的窗口
-        parts: list[str] = []
-        segments = 0
+        first_text: list[str] = []
+        segments: list[dict] = []
+        cut = 0
         try:
             for offset in range(0, len(samples), window):
                 vad.accept_waveform(samples[offset:offset + window])
                 while not vad.empty():
                     segment = vad.front
                     vad.pop()
-                    segments += 1
-                    self._decode_segment(segment.samples, parts)
+                    cut += 1
+                    item = self._decode_segment(
+                        segment.samples, len(segments),
+                        int(getattr(segment, "start", 0) or 0))
+                    if item is not None:
+                        segments.append(item)
+                        first_text.append(item["text"])
             vad.flush()
             while not vad.empty():
                 segment = vad.front
                 vad.pop()
-                segments += 1
-                self._decode_segment(segment.samples, parts)
+                cut += 1
+                item = self._decode_segment(
+                    segment.samples, len(segments),
+                    int(getattr(segment, "start", 0) or 0))
+                if item is not None:
+                    segments.append(item)
+                    first_text.append(item["text"])
         finally:
             vad.reset()
-        text = " ".join(parts).strip()
-        if not text and segments:
+        text = " ".join(first_text).strip()
+        if not text and cut:
             # VAD 切出了段但全部识别失败（例如 mel 特征异常）：退回整段识别，
-            # 避免把"VAD 优化路径的失败"放大成整个请求失败。
+            # 避免把"VAD 优化路径的失败"放大成整个请求失败；时间戳退化为
+            # 单段 0-duration，不伪造切分。
             log.warning("ASR VAD 段全部识别失败（segments=%d），回退整段识别",
-                        segments)
+                        cut)
             text = self._decode(samples)
+            if text:
+                segments = [{"id": 0, "start_s": 0.0,
+                             "end_s": round(len(samples) / SAMPLE_RATE, 3),
+                             "text": text}]
         return text, segments
 
     def transcribe(self, samples: array.array) -> dict:
@@ -216,18 +236,22 @@ class SenseVoiceEngine:
                 "音频时长 %.1fs 超过 asr.max_seconds=%d"
                 % (duration, self.max_seconds))
         started = time.monotonic()
-        segments = 0
+        segments: list[dict] = []
         if self.vad_enabled and len(samples) > 0:
             text, segments = self._decode_with_vad(samples)
         elif len(samples) > 0:
             text = self._decode(samples)
+            if text:
+                segments = [{"id": 0, "start_s": 0.0,
+                             "end_s": round(duration, 3), "text": text}]
         else:
             text = ""
         return {"text": text,
                 "language": self.language,
                 "duration_s": round(duration, 3),
                 "asr_s": round(time.monotonic() - started, 3),
-                "vad_segments": segments}
+                "vad_segments": len(segments),
+                "segments": segments}
 
 
 class FakeAsrEngine:
@@ -252,7 +276,11 @@ class FakeAsrEngine:
             if any(abs(sample) > 1e-6 for sample in samples[:SAMPLE_RATE]):
                 text = "fake transcript"
         return {"text": text, "language": self.language,
-                "duration_s": round(duration, 3), "asr_s": 0.0}
+                "duration_s": round(duration, 3), "asr_s": 0.0,
+                "vad_segments": 1 if text else 0,
+                "segments": ([{"id": 0, "start_s": 0.0,
+                               "end_s": round(duration, 3), "text": text}]
+                             if text else [])}
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +331,8 @@ class AsrWorker:
                  "language": result.get("language", "auto"),
                  "duration_s": result.get("duration_s", 0.0),
                  "asr_s": result.get("asr_s", 0.0),
-                 "vad_segments": result.get("vad_segments", 0)}
+                 "vad_segments": result.get("vad_segments", 0),
+                 "segments": result.get("segments") or []}
         self._send(wfile, frame)
 
     def serve_connection(self, conn, rfile, wfile) -> None:

@@ -444,7 +444,8 @@ class AsrManager:
                   "language": frame.get("language") or self.language,
                   "duration_s": float(frame.get("duration_s") or 0.0),
                   "asr_s": float(frame.get("asr_s") or 0.0),
-                  "vad_segments": int(frame.get("vad_segments") or 0)}
+                  "vad_segments": int(frame.get("vad_segments") or 0),
+                  "segments": list(frame.get("segments") or [])}
         log.debug("ASR 转写完成：%.3fs 音频 → %d 字符（asr_s=%.3f, "
                   "vad_segments=%d）", result["duration_s"],
                   len(result["text"]), result["asr_s"],

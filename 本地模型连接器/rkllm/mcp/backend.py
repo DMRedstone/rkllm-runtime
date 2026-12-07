@@ -484,9 +484,9 @@ class HttpBackend:
             self._drop_connection()
             raise BackendError("读取板端转写响应失败：%s" % exc) from exc
         text = raw.decode("utf-8", "replace")
-        if (response_format or "json") == "text":
+        if (response_format or "json") in ("text", "srt", "vtt"):
             return {"text": text.strip(), "language": language or "auto",
-                    "duration_s": None}
+                    "duration_s": None, "segments": []}
         try:
             payload = json.loads(text or "{}")
         except json.JSONDecodeError as exc:
@@ -496,7 +496,8 @@ class HttpBackend:
             raise BackendError("板端转写响应形状非法：%r" % (payload,))
         return {"text": str(payload.get("text") or ""),
                 "language": payload.get("language") or language or "auto",
-                "duration_s": payload.get("duration_s")}
+                "duration_s": payload.get("duration_s"),
+                "segments": payload.get("segments") or []}
 
 
 class LocalBackend:

@@ -102,6 +102,12 @@ class FakeAsrManager:
     def preflight(self) -> None:
         return None
 
+    def status(self) -> dict:
+        return {"enabled": True, "state": "ready",
+                "model_dir": self.model_dir, "language": self.language,
+                "vad": self.vad, "max_seconds": self.max_seconds,
+                "restarts": 0, "last_error": None}
+
     def start(self) -> None:
         self.started += 1
 
@@ -113,9 +119,17 @@ class FakeAsrManager:
                            "timeout_s": timeout_s})
         if self.fail is not None:
             raise self.fail
+        duration = len(samples) / SR
         return {"text": self.text, "language": self.language,
-                "duration_s": len(samples) / SR, "asr_s": 0.1,
-                "vad_segments": 1}
+                "duration_s": duration, "asr_s": 0.1,
+                "vad_segments": 2 if self.text else 0,
+                "segments": ([{"id": 0, "start_s": 0.0,
+                               "end_s": round(duration / 2, 3),
+                               "text": self.text},
+                              {"id": 1, "start_s": round(duration / 2, 3),
+                               "end_s": round(duration, 3),
+                               "text": self.text + "2"}]
+                             if self.text else [])}
 
 
 def _client_with_manager(cfg, manager):
@@ -252,17 +266,48 @@ def test_transcription_root_alias_works():
     assert response.json()["text"] == "别名"
 
 
-@pytest.mark.parametrize("fmt", ["srt", "vtt", "verbose_json"])
-def test_unsupported_response_format_501(fmt):
+def test_srt_timestamps():
     cfg = make_cfg()
-    client, _app = _client_with_manager(cfg, FakeAsrManager())
+    client, _app = _client_with_manager(cfg, FakeAsrManager(text="你好"))
     with client:
-        response = _post_audio(client, make_wav(0.2),
-                               fields={"response_format": fmt})
-    assert response.status_code == 501
-    error = response.json()["error"]
-    assert error["code"] == "unsupported_response_format"
-    assert error["param"] == "response_format"
+        response = _post_audio(client, make_wav(0.4),
+                               fields={"response_format": "srt"})
+    assert response.status_code == 200
+    assert "application/x-subrip" in response.headers["content-type"]
+    body = response.text
+    assert "1\n00:00:00,000 -->" in body
+    assert "你好" in body
+    assert response.headers["X-RKLLM-ASR-Segments"] == "2"
+
+
+def test_vtt_timestamps():
+    cfg = make_cfg()
+    client, _app = _client_with_manager(cfg, FakeAsrManager(text="你好"))
+    with client:
+        response = _post_audio(client, make_wav(0.4),
+                               fields={"response_format": "vtt"})
+    assert response.status_code == 200
+    assert "text/vtt" in response.headers["content-type"]
+    assert response.text.startswith("WEBVTT")
+    assert "00:00:00.000 -->" in response.text
+
+
+def test_verbose_json_has_segments_and_start_end():
+    cfg = make_cfg()
+    client, _app = _client_with_manager(cfg, FakeAsrManager(text="你好"))
+    with client:
+        response = _post_audio(client, make_wav(0.4),
+                               fields={"response_format": "verbose_json"})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["task"] == "transcribe"
+    assert data["text"] == "你好"
+    assert data["duration"] > 0
+    assert len(data["segments"]) == 2
+    first = data["segments"][0]
+    assert first["start"] == 0.0
+    assert first["end"] > first["start"]
+    assert first["text"] == "你好"
 
 
 def test_invalid_response_format_400():
@@ -399,6 +444,22 @@ def test_manager_errors_map_to_http_codes():
         assert response.json()["error"]["code"] == code
 
 
+def test_health_reports_asr_state():
+    cfg = make_cfg()
+    client, _app = _client_with_manager(cfg, FakeAsrManager(text="health"))
+    data = client.get("/health").json()
+    assert data["asr"]["enabled"] is True
+    assert data["asr"]["state"] == "ready"
+    assert data["asr"]["language"] == "auto"
+
+
+def test_health_reports_disabled_asr():
+    cfg = make_cfg(RKLLM_ASR_ENABLED="0")
+    client = TestClient(create_app(cfg, supervisor=None))
+    data = client.get("/health").json()
+    assert data["asr"] == {"enabled": False, "state": "disabled"}
+
+
 # ---------------------------------------------------------------------------
 # 4. ASR 管理器 ↔ 子进程（真实 frames.py 帧协议，--fake 引擎）
 # ---------------------------------------------------------------------------
@@ -478,7 +539,9 @@ class _FakeMcpBackend:
         if self.error is not None:
             raise self.error
         return {"text": self.text, "language": kwargs.get("language", "auto"),
-                "duration_s": 0.5}
+                "duration_s": 0.5,
+                "segments": ([{"id": 0, "start": 0.1, "end": 0.4,
+                               "text": self.text}] if self.text else [])}
 
 
 def test_mcp_tool_definition_has_transcribe_schema():
@@ -513,13 +576,35 @@ def test_mcp_transcribe_handler_base64_and_path(tmp_path):
     assert backend.calls[-1]["response_format"] == "text"
 
 
+def test_mcp_transcribe_verbose_json_returns_segments():
+    backend = _FakeMcpBackend(text="带时间戳")
+    handlers = _mcp_handlers(backend)
+    encoded = base64.b64encode(make_wav(0.2)).decode()
+    result = handlers["transcribe"]({"audio_base64": encoded,
+                                     "response_format": "verbose_json"})
+    assert backend.calls[-1]["response_format"] == "verbose_json"
+    assert result["_meta"]["segments"][0]["text"] == "带时间戳"
+    assert result["structuredContent"]["segments"][0]["start"] == 0.1
+    assert result["content"][0]["text"] == "带时间戳"
+
+
+def test_mcp_transcribe_srt_passthrough():
+    backend = _FakeMcpBackend(text="1\n00:00:00,000 --> 00:00:00,400\n字幕")
+    handlers = _mcp_handlers(backend)
+    encoded = base64.b64encode(make_wav(0.2)).decode()
+    result = handlers["transcribe"]({"audio_base64": encoded,
+                                     "response_format": "srt"})
+    assert backend.calls[-1]["response_format"] == "srt"
+    assert "00:00:00,000" in result["content"][0]["text"]
+
+
 @pytest.mark.parametrize("arguments", [
     {},
     {"audio_base64": "eA==", "audio_path": "/tmp/x.wav"},
     {"audio_path": "/no/such/audio.wav"},
     {"audio_base64": "!!!not-base64!!!"},
     {"audio_base64": "eA==", "language": "xx"},
-    {"audio_base64": "eA==", "response_format": "srt"},
+    {"audio_base64": "eA==", "response_format": "nope"},
     {"audio_base64": ""},
 ])
 def test_mcp_transcribe_invalid_arguments(arguments):

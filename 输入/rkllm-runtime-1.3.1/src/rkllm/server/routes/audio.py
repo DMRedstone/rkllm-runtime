@@ -9,7 +9,8 @@
                     的语言在 asr.language 固定（sherpa 的 language 是加载期
                     参数），请求值与之冲突时显式 400 而不是假装生效。
     response_format json（默认）→ {"text": ...}；text → 纯文本；
-                    srt/vtt/verbose_json 一期 501。
+                    verbose_json → 带 segments/start/end 的结构；srt/vtt →
+                    字幕（段时间戳来自 silero VAD 段；无 VAD 时为整段 0-duration）。
     temperature     可选；CPU ASR 无采样温度，接受但忽略（响应头标注）。
 
 解码链全部在 HTTP 进程：标准库 `wave` → float32 / 16 kHz / mono；非 wav 用
@@ -48,9 +49,10 @@ router = APIRouter()
 SAMPLE_RATE = 16000
 # asr.language 的合法取值（与 config.py choices 同源）
 LANGUAGES = ("auto", "zh", "en", "ja", "ko", "yue")
-# response_format 一期实现：json/text；其余显式 501
-SUPPORTED_FORMATS = ("json", "text")
-UNSUPPORTED_FORMATS = ("srt", "vtt", "verbose_json")
+# response_format：json/text + verbose_json/srt/vtt（段时间戳来自 VAD）
+SUPPORTED_FORMATS = ("json", "text", "verbose_json", "srt", "vtt")
+# 兼容旧常量名（测试/外部可能 import）；现已没有“声明但不支持”的格式。
+UNSUPPORTED_FORMATS: tuple[str, ...] = ()
 # ffmpeg 解码超时：与 asr.max_seconds 同量级，防止畸形文件挂死
 FFMPEG_TIMEOUT_MIN_S = 20
 
@@ -280,6 +282,69 @@ def _unsupported_response(cfg, reason: str = "") -> JSONResponse:
                       headers={"X-RKLLM-Endpoint": "unsupported"})
 
 
+def _normalize_segments(result: dict, duration: float,
+                        text: str) -> list[dict]:
+    """把 worker 返回的段规范成 OpenAI verbose_json 的 start/end/text。
+
+    worker 若有 VAD 段就用其 start_s/end_s；没有段（静音、旧 worker、无 VAD）
+    时返回空列表——srt/vtt 针对有文本但无段的情况退化为整段一条，不伪造
+    多个时间点。
+    """
+    raw = result.get("segments") or []
+    out: list[dict] = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        try:
+            start = max(0.0, float(item.get("start_s", 0.0)))
+            end = float(item.get("end_s", start))
+        except (TypeError, ValueError):
+            continue
+        if end < start:
+            end = start
+        seg_text = str(item.get("text") or "").strip()
+        if not seg_text:
+            continue
+        out.append({"id": int(item.get("id", i)), "start": round(start, 3),
+                    "end": round(min(end, duration) if duration else end, 3),
+                    "text": seg_text})
+    if not out and text:
+        out = [{"id": 0, "start": 0.0, "end": round(float(duration), 3),
+                "text": text}]
+    return out
+
+
+def _srt_ts(seconds: float) -> str:
+    total_ms = max(0, int(round(float(seconds) * 1000)))
+    hours, rem = divmod(total_ms, 3600000)
+    minutes, rem = divmod(rem, 60000)
+    secs, millis = divmod(rem, 1000)
+    return "%02d:%02d:%02d,%03d" % (hours, minutes, secs, millis)
+
+
+def _vtt_ts(seconds: float) -> str:
+    return _srt_ts(seconds).replace(",", ".")
+
+
+def _render_srt(segments: list[dict]) -> str:
+    lines = []
+    for index, seg in enumerate(segments, 1):
+        lines.append(str(index))
+        lines.append("%s --> %s" % (_srt_ts(seg["start"]), _srt_ts(seg["end"])))
+        lines.append(seg["text"])
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _render_vtt(segments: list[dict]) -> str:
+    lines = ["WEBVTT", ""]
+    for seg in segments:
+        lines.append("%s --> %s" % (_vtt_ts(seg["start"]), _vtt_ts(seg["end"])))
+        lines.append(seg["text"])
+        lines.append("")
+    return "\n".join(lines)
+
+
 def _unavailable_response(message: str,
                           retry_after_s: int | None = None) -> JSONResponse:
     headers = {"X-RKLLM-ASR": "unavailable"}
@@ -327,16 +392,10 @@ async def audio_transcriptions(request: Request):
     # -- 参数：model（忽略）/ language / response_format / temperature ------
     response_format = (fields.get("response_format") or ("", b""))[1] \
         .decode("utf-8", "replace").strip() or "json"
-    if response_format in UNSUPPORTED_FORMATS:
-        return http_error(
-            501, "invalid_request_error",
-            "response_format=%r 一期未实现（仅支持 json/text；srt/vtt/"
-            "verbose_json 需要时间戳/分段信息）" % response_format,
-            param="response_format", code="unsupported_response_format",
-            headers={"X-RKLLM-Endpoint": "unsupported"})
     if response_format not in SUPPORTED_FORMATS:
         return invalid_request(
-            "非法 response_format=%r（支持 json/text）" % response_format,
+            "非法 response_format=%r（支持 %s）"
+            % (response_format, "/".join(SUPPORTED_FORMATS)),
             param="response_format", code="invalid_response_format")
 
     language = (fields.get("language") or ("", b""))[1] \
@@ -416,12 +475,29 @@ async def audio_transcriptions(request: Request):
                           headers={"X-RKLLM-ASR": "error"})
 
     text = str(result.get("text") or "")
+    asr_duration = float(result.get("duration_s") or duration)
+    segments = _normalize_segments(result, asr_duration, text)
     headers["X-RKLLM-ASR-Language"] = str(
         result.get("language") or effective_language)
-    headers["X-RKLLM-ASR-Audio-Seconds"] = "%.3f" % float(
-        result.get("duration_s") or duration)
+    headers["X-RKLLM-ASR-Audio-Seconds"] = "%.3f" % asr_duration
+    headers["X-RKLLM-ASR-Segments"] = str(len(segments))
     if response_format == "text":
         return PlainTextResponse(text, headers=headers)
+    if response_format == "verbose_json":
+        return JSONResponse({
+            "task": "transcribe",
+            "language": str(result.get("language") or effective_language),
+            "duration": round(asr_duration, 3),
+            "text": text,
+            "segments": segments,
+        }, headers=headers)
+    if response_format == "srt":
+        return PlainTextResponse(
+            _render_srt(segments), media_type="application/x-subrip",
+            headers=headers)
+    if response_format == "vtt":
+        return PlainTextResponse(
+            _render_vtt(segments), media_type="text/vtt", headers=headers)
     return JSONResponse({"text": text}, headers=headers)
 
 

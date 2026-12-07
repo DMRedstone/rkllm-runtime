@@ -67,10 +67,37 @@ def _cmd_info(args) -> int:
     except Exception as exc:                      # noqa: BLE001
         info["library_error"] = str(exc)[:200]
     info["model_dirs"] = _search_dirs(getattr(args, "model_dir", None))
+    # PI-1：官方性能基线（只读；无 --model 时列出全部 RK3588 w8a8 行）。
+    try:
+        from .platform import derive_class
+        from .platform.perfbaseline import (BASELINE_SOURCE, baseline_for,
+                                            baseline_rows)
+        model = getattr(args, "model", None)
+        rows = baseline_rows()
+        matched = None
+        if model:
+            cls = derive_class(model)
+            matched = baseline_for(model, cls)
+        info["perf_baseline"] = {
+            "source": BASELINE_SOURCE,
+            "matched": (matched.as_dict() if matched else None),
+            "rows": [row.as_dict() for row in rows],
+        }
+    except Exception as exc:          # 基线是只读辅助信息，失败不影响 info
+        info["perf_baseline_error"] = str(exc)[:200]
     if getattr(args, "json", False):
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
     for key, value in info.items():
+        if key == "perf_baseline" and isinstance(value, dict):
+            print("%-18s %s" % ("perf_baseline", value.get("source")))
+            matched = value.get("matched")
+            if matched:
+                print("%-18s %s %s %s TTFT=%.2fms decode=%.2f tok/s memory=%.0fMB"
+                      % ("", matched["family"], matched["model_class"],
+                         matched["dtype"], matched["ttft_ms"],
+                         matched["decode_tok_s"], matched["memory_mb"]))
+            continue
         print("%-18s %s" % (key, value))
     return 0
 def _cmd_selftest(args) -> int:
